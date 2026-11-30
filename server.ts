@@ -140,12 +140,20 @@ interface PvnaCacheEntry {
 const pvnaCache = new Map<string, PvnaCacheEntry>();
 const PVNA_CACHE_TTL_MS = 2 * 60 * 1000;
 
-interface DuprTokenCache {
-  token: string;
-  expiresAt: number;
+const DUPR_WEEKLY_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
+const DUPR_CACHE_DIR = path.resolve(__dirname, ".cache");
+const DUPR_WEEKLY_CACHE_FILE = path.resolve(DUPR_CACHE_DIR, "dupr-weekly.json");
+
+interface WeeklyDuprSnapshot {
+  updatedAt: number;
+  nextUpdateAt: number;
+  publishedAt?: string;
+  source: string;
+  players: any[];
 }
 
-let cachedDuprToken: DuprTokenCache | null = null;
+let cachedWeeklyDupr: WeeklyDuprSnapshot | null = null;
+let duprSyncInFlight: Promise<WeeklyDuprSnapshot> | null = null;
 
 function normalizeVietnameseText(str: string): string {
   if (!str) return "";
@@ -265,69 +273,184 @@ function matchesPvnaPlayer(player: any, normQuery: string): boolean {
   return tokens.every((tok) => haystack.includes(tok));
 }
 
-async function getDuprBearerToken(): Promise<string | null> {
-  const staticToken = process.env.DUPR_BEARER_TOKEN?.trim();
-  if (staticToken) return staticToken;
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _;
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const code = parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _;
+    })
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .trim();
+}
 
-  if (cachedDuprToken && cachedDuprToken.expiresAt > Date.now()) {
-    return cachedDuprToken.token;
-  }
-
-  const clientKey = process.env.DUPR_CLIENT_KEY?.trim();
-  const clientSecret = process.env.DUPR_CLIENT_SECRET?.trim();
-  if (!clientKey || !clientSecret) return null;
-
+function readWeeklyDuprFromDisk(): WeeklyDuprSnapshot | null {
   try {
-    const encoded = Buffer.from(`${clientKey}:${clientSecret}`).toString("base64");
-    const authRes = await fetch("https://api.dupr.com/auth/v1.0/token", {
-      method: "POST",
-      headers: {
-        "x-authorization": encoded,
-        "Content-Type": "application/json",
-      },
-      signal: AbortSignal.timeout(8000),
-    });
-
-    if (!authRes.ok) return null;
-    const authJson: any = await authRes.json();
-    const token = authJson?.result?.token || authJson?.token;
-    if (!token) return null;
-
-    cachedDuprToken = {
-      token,
-      expiresAt: Date.now() + 20 * 60 * 1000,
-    };
-    return token;
+    if (!DUPR_WEEKLY_CACHE_FILE.startsWith(DUPR_CACHE_DIR + path.sep)) return null;
+    if (!fs.existsSync(DUPR_WEEKLY_CACHE_FILE)) return null;
+    const raw = fs.readFileSync(DUPR_WEEKLY_CACHE_FILE, "utf8");
+    const parsed = JSON.parse(raw) as WeeklyDuprSnapshot;
+    if (!parsed || !Array.isArray(parsed.players) || typeof parsed.updatedAt !== "number") {
+      return null;
+    }
+    return parsed;
   } catch {
     return null;
   }
 }
 
-function mapDuprHitToPlayer(hit: any): any {
-  const fullName =
-    hit?.fullName ||
-    [hit?.firstName, hit?.lastName].filter(Boolean).join(" ").trim() ||
-    "VĐV DUPR";
-  const ratings = hit?.ratings || {};
-  const doubles = Number(ratings.doubles ?? hit?.doubles ?? 0) || 0;
-  const singles = Number(ratings.singles ?? hit?.singles ?? 0) || 0;
-  const genderRaw = String(hit?.gender || "").toLowerCase();
+function writeWeeklyDuprToDisk(snapshot: WeeklyDuprSnapshot): void {
+  try {
+    if (!DUPR_WEEKLY_CACHE_FILE.startsWith(DUPR_CACHE_DIR + path.sep)) return;
+    fs.mkdirSync(DUPR_CACHE_DIR, { recursive: true });
+    fs.writeFileSync(DUPR_WEEKLY_CACHE_FILE, JSON.stringify(snapshot), "utf8");
+  } catch (err: any) {
+    console.warn("[DUPR Weekly Cache Write Warning]:", err?.message || err);
+  }
+}
 
+async function fetchPublicWeeklyDuprRankings(): Promise<WeeklyDuprSnapshot> {
+  const response = await fetch("https://www.dupr.com/rankings", {
+    method: "GET",
+    headers: {
+      Accept: "text/html,application/xhtml+xml",
+      "User-Agent": "NayCourt-Tournament-App/1.0",
+    },
+    signal: AbortSignal.timeout(15000),
+  });
+
+  if (!response.ok) {
+    throw new Error(`DUPR rankings HTTP ${response.status}`);
+  }
+
+  const html = await response.text();
+  const pubMatch = html.match(/<!--\s*Last Published:\s*([^>]+?)\s*-->/);
+  const publishedAt = pubMatch?.[1]?.trim() || undefined;
+
+  const listBlocks = html.split(/class="[^"]*w-dyn-list[^"]*"/);
+  const sectionConfigs: Array<{ gender: "nam" | "nu"; format: "doubles" | "singles"; division: string }> = [
+    { gender: "nam", format: "doubles", division: "DUPR Open" },
+    { gender: "nu", format: "doubles", division: "DUPR Open" },
+    { gender: "nam", format: "singles", division: "DUPR Open" },
+    { gender: "nu", format: "singles", division: "DUPR Open" },
+    { gender: "nam", format: "doubles", division: "DUPR Senior 50+" },
+    { gender: "nu", format: "doubles", division: "DUPR Senior 50+" },
+    { gender: "nam", format: "singles", division: "DUPR Senior 50+" },
+    { gender: "nu", format: "singles", division: "DUPR Senior 50+" },
+    { gender: "nam", format: "doubles", division: "DUPR Junior U19" },
+    { gender: "nu", format: "doubles", division: "DUPR Junior U19" },
+    { gender: "nam", format: "singles", division: "DUPR Junior U19" },
+    { gender: "nu", format: "singles", division: "DUPR Junior U19" },
+  ];
+
+  const mergedByKey = new Map<string, any>();
+  const rowRegex =
+    /<div class="heading-table name">([^<]+)<\/div>[\s\S]{0,600}?<div class="heading-table right">([\d.]+)<\/div>/g;
+
+  for (let i = 0; i < sectionConfigs.length; i++) {
+    const block = listBlocks[i + 2];
+    if (!block) continue;
+    const cfg = sectionConfigs[i]!;
+    rowRegex.lastIndex = 0;
+
+    let match: RegExpExecArray | null;
+    while ((match = rowRegex.exec(block)) !== null) {
+      const name = decodeHtmlEntities(match[1] || "");
+      const rating = Number(match[2]);
+      if (!name || !Number.isFinite(rating) || rating < 1 || rating > 9) continue;
+
+      const normKey = `${cfg.gender}_${normalizeVietnameseText(name)}`;
+      const existing = mergedByKey.get(normKey);
+      if (existing) {
+        if (cfg.format === "doubles" && rating > existing.duprDoubles) {
+          existing.duprDoubles = rating;
+        }
+        if (cfg.format === "singles" && rating > existing.duprSingles) {
+          existing.duprSingles = rating;
+        }
+      } else {
+        const slug = normalizeVietnameseText(name).replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+        mergedByKey.set(normKey, {
+          id: `dupr_weekly_${slug || mergedByKey.size}`,
+          name,
+          gender: cfg.gender,
+          club: cfg.division,
+          province: "DUPR Global",
+          duprDoubles: cfg.format === "doubles" ? rating : 0,
+          duprSingles: cfg.format === "singles" ? rating : 0,
+          pvnaDoubles: 0,
+          pvnaSingles: 0,
+          isDuprPlayer: true,
+          isPvnaPlayer: false,
+        });
+      }
+    }
+  }
+
+  const players = Array.from(mergedByKey.values());
+  const now = Date.now();
   return {
-    id: `dupr_live_${hit?.duprId || hit?.id || fullName}`,
-    name: fullName,
-    gender: genderRaw === "female" || genderRaw === "f" ? "nu" : "nam",
-    club: hit?.club || "DUPR Global",
-    province: hit?.shortAddress || hit?.address || hit?.country || "",
-    duprDoubles: doubles,
-    duprSingles: singles,
-    pvnaDoubles: 0,
-    pvnaSingles: 0,
-    duprId: hit?.duprId || "",
-    avatarUrl: hit?.imageUrl || "",
-    isDuprPlayer: true,
-    isPvnaPlayer: false,
+    updatedAt: now,
+    nextUpdateAt: now + DUPR_WEEKLY_INTERVAL_MS,
+    publishedAt,
+    source: "dupr.com/rankings",
+    players,
   };
+}
+
+async function getWeeklyDuprSnapshot(forceRefresh = false): Promise<WeeklyDuprSnapshot> {
+  if (!cachedWeeklyDupr) {
+    cachedWeeklyDupr = readWeeklyDuprFromDisk();
+  }
+
+  const now = Date.now();
+  const isStale =
+    !cachedWeeklyDupr ||
+    cachedWeeklyDupr.players.length === 0 ||
+    now - cachedWeeklyDupr.updatedAt >= DUPR_WEEKLY_INTERVAL_MS;
+
+  if (!isStale && !forceRefresh && cachedWeeklyDupr) {
+    return cachedWeeklyDupr;
+  }
+
+  if (duprSyncInFlight) {
+    return duprSyncInFlight;
+  }
+
+  duprSyncInFlight = (async () => {
+    try {
+      const fresh = await fetchPublicWeeklyDuprRankings();
+      if (fresh.players.length > 0) {
+        cachedWeeklyDupr = fresh;
+        writeWeeklyDuprToDisk(fresh);
+        return fresh;
+      }
+    } catch (err: any) {
+      console.warn("[DUPR Weekly Sync Warning]:", err?.message || err);
+    }
+
+    if (cachedWeeklyDupr) {
+      return cachedWeeklyDupr;
+    }
+
+    return {
+      updatedAt: now,
+      nextUpdateAt: now + DUPR_WEEKLY_INTERVAL_MS,
+      source: "local",
+      players: [],
+    };
+  })().finally(() => {
+    duprSyncInFlight = null;
+  });
+
+  return duprSyncInFlight;
 }
 
 function getGeminiClient() {
@@ -692,103 +815,26 @@ async function createServer() {
     }
   });
 
-  // Proxy DUPR chính thức (yêu cầu DUPR Partner Bearer Token hoặc Client Key/Secret trong env)
-  app.post("/api/dupr-proxy/search", async (req, res) => {
+  // Dữ liệu DUPR tự động đồng bộ hàng tuần (không cần secret hay partner key)
+  app.get("/api/dupr/weekly", async (_req, res) => {
     try {
-      const rawQuery = typeof req.body?.query === "string" ? req.body.query.trim() : "";
-      if (!rawQuery) {
-        return res.json({ success: true, requiresAuth: false, players: [] });
-      }
-
-      const token = await getDuprBearerToken();
-      if (!token) {
-        return res.json({
-          success: false,
-          requiresAuth: true,
-          players: [],
-        });
-      }
-
-      const players: any[] = [];
-      const seenIds = new Set<string>();
-
-      const addHit = (hit: any) => {
-        const mapped = mapDuprHitToPlayer(hit);
-        const key = String(mapped.duprId || mapped.id);
-        if (!seenIds.has(key)) {
-          seenIds.add(key);
-          players.push(mapped);
-        }
-      };
-
-      // Nếu người dùng nhập mã DUPR ID (5-8 ký tự chữ số viết liền), thử tìm theo ID trước
-      if (/^[a-zA-Z0-9]{5,8}$/.test(rawQuery)) {
-        try {
-          const idRes = await fetch("https://api.dupr.com/player/v1.0/search/byDuprId", {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${token}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({ duprId: rawQuery.toUpperCase() }),
-            signal: AbortSignal.timeout(7000),
-          });
-          if (idRes.ok) {
-            const idJson: any = await idRes.json();
-            if (idJson?.result) addHit(idJson.result);
-          }
-        } catch {
-          // Bỏ qua nếu không khớp ID
-        }
-      }
-
-      const searchRes = await fetch("https://api.dupr.com/player/v1.0/search", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          filter: { fullName: rawQuery },
-          limit: 30,
-          offset: 0,
-        }),
-        signal: AbortSignal.timeout(8000),
-      });
-
-      if (searchRes.status === 401 || searchRes.status === 403) {
-        cachedDuprToken = null;
-        return res.json({
-          success: false,
-          requiresAuth: true,
-          players: [],
-        });
-      }
-
-      if (!searchRes.ok) {
-        return res.json({ success: false, requiresAuth: false, players });
-      }
-
-      const searchJson: any = await searchRes.json();
-      const hits: any[] = Array.isArray(searchJson?.result?.hits)
-        ? searchJson.result.hits
-        : Array.isArray(searchJson?.results)
-        ? searchJson.results
-        : [];
-      for (const hit of hits) {
-        addHit(hit);
-      }
-
+      const snapshot = await getWeeklyDuprSnapshot(false);
       return res.json({
         success: true,
-        requiresAuth: false,
-        players,
+        updatedAt: snapshot.updatedAt,
+        nextUpdateAt: snapshot.nextUpdateAt,
+        publishedAt: snapshot.publishedAt || null,
+        source: snapshot.source,
+        players: snapshot.players,
       });
     } catch (err: any) {
-      console.error("[DUPR Proxy Error]:", err?.message || err);
+      console.error("[DUPR Weekly Error]:", err?.message || err);
       return res.json({
         success: false,
-        requiresAuth: false,
+        updatedAt: Date.now(),
+        nextUpdateAt: Date.now() + DUPR_WEEKLY_INTERVAL_MS,
+        publishedAt: null,
+        source: "local",
         players: [],
       });
     }
@@ -2132,6 +2178,12 @@ async function createServer() {
 
   server.listen(PORT, "0.0.0.0", () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
+    // Kiểm tra và tự động cập nhật bảng điểm DUPR định kỳ hàng tuần
+    void getWeeklyDuprSnapshot(false);
+    const weeklyCheckTimer = setInterval(() => {
+      void getWeeklyDuprSnapshot(false);
+    }, 12 * 60 * 60 * 1000);
+    weeklyCheckTimer.unref?.();
   });
 }
 

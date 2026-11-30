@@ -3,7 +3,7 @@ import {
   getDuprLeaderboard,
   getPvnaLeaderboard,
   searchLivePvnaPlayers,
-  searchLiveDuprPlayers,
+  fetchWeeklyDuprSnapshot,
   normalizeVietnamese,
   type RatedPlayer,
 } from "@/lib/rating-database";
@@ -55,10 +55,10 @@ export function DuprPvnaLookupModal({
   const [query, setQuery] = useState("");
   const [activeTab, setActiveTab] = useState<RatingSystemTab>("dupr");
   const [livePvnaPlayers, setLivePvnaPlayers] = useState<RatedPlayer[]>([]);
-  const [liveDuprPlayers, setLiveDuprPlayers] = useState<RatedPlayer[]>([]);
+  const [weeklyDuprPlayers, setWeeklyDuprPlayers] = useState<RatedPlayer[]>([]);
+  const [duprUpdatedAt, setDuprUpdatedAt] = useState<number | null>(null);
   const [isLoadingLive, setIsLoadingLive] = useState(false);
   const [pvnaLiveOk, setPvnaLiveOk] = useState<boolean | null>(null);
-  const [duprRequiresAuth, setDuprRequiresAuth] = useState(false);
 
   // Đồng bộ initialQuery khi mở modal từ ô VĐV cụ thể hoặc reset trống khi mở từ thanh công cụ
   useEffect(() => {
@@ -67,11 +67,10 @@ export function DuprPvnaLookupModal({
     }
   }, [isOpen, initialQuery]);
 
-  // Tải dữ liệu trực tiếp tách biệt 100% giữa PVNA và DUPR
+  // Tải dữ liệu tách biệt: PVNA tra cứu trực tiếp, DUPR tự động cập nhật theo tuần (không gọi liên tục)
   useEffect(() => {
     if (!isOpen) {
       setLivePvnaPlayers([]);
-      setLiveDuprPlayers([]);
       setIsLoadingLive(false);
       setPvnaLiveOk(null);
       return;
@@ -80,7 +79,6 @@ export function DuprPvnaLookupModal({
     let active = true;
 
     if (activeTab === "pvna") {
-      setLiveDuprPlayers([]);
       setIsLoadingLive(true);
       const sortBy = eventMode === "don" ? "singleScore" : "doubleScore";
       const timer = setTimeout(async () => {
@@ -104,35 +102,32 @@ export function DuprPvnaLookupModal({
       };
     }
 
-    // Hệ thống DUPR (tách riêng hoàn toàn khỏi PVNA)
+    // Hệ thống DUPR: tải bản đồng bộ hàng tuần (được cache, không cần gọi lại khi gõ)
     setLivePvnaPlayers([]);
     setPvnaLiveOk(null);
-    if (!query.trim()) {
-      setLiveDuprPlayers([]);
+    if (weeklyDuprPlayers.length > 0) {
       setIsLoadingLive(false);
       return;
     }
 
     setIsLoadingLive(true);
-    const timer = setTimeout(async () => {
-      try {
-        const res = await searchLiveDuprPlayers(query);
-        if (active) {
-          setLiveDuprPlayers(res.players);
-          setDuprRequiresAuth(Boolean(res.requiresAuth));
-        }
-      } catch (e) {
-        console.debug("Lỗi tra cứu DUPR trực tiếp:", e);
-      } finally {
+    fetchWeeklyDuprSnapshot()
+      .then((snapshot) => {
+        if (!active) return;
+        setWeeklyDuprPlayers(snapshot.players);
+        setDuprUpdatedAt(snapshot.updatedAt);
+      })
+      .catch((e) => {
+        console.debug("Lỗi tải bản DUPR tuần:", e);
+      })
+      .finally(() => {
         if (active) setIsLoadingLive(false);
-      }
-    }, 280);
+      });
 
     return () => {
       active = false;
-      clearTimeout(timer);
     };
-  }, [isOpen, activeTab, query, eventMode]);
+  }, [isOpen, activeTab, query, eventMode, weeklyDuprPlayers.length]);
 
   const getPlayerScores = (player: RatedPlayer, tab: RatingSystemTab) => {
     const doubles = tab === "dupr" ? player.duprDoubles : player.pvnaDoubles;
@@ -154,29 +149,7 @@ export function DuprPvnaLookupModal({
   // Danh sách kết quả hiển thị cho Tab hiện tại (không bao giờ trộn lẫn DUPR & PVNA)
   const results = useMemo(() => {
     if (activeTab === "dupr") {
-      const local = getDuprLeaderboard("all", query);
-      if (!query.trim() || liveDuprPlayers.length === 0) {
-        return local;
-      }
-
-      const map = new Map<string, RatedPlayer>();
-      for (const p of liveDuprPlayers) {
-        const key = (p.duprId || `${normalizeVietnamese(p.name)}_${p.id}`).toLowerCase();
-        map.set(key, p);
-      }
-      for (const p of local) {
-        const key = (p.duprId || `${normalizeVietnamese(p.name)}_${p.id}`).toLowerCase();
-        if (!map.has(key)) {
-          map.set(key, p);
-        }
-      }
-
-      const list = Array.from(map.values());
-      list.sort(
-        (a, b) =>
-          Math.max(b.duprDoubles, b.duprSingles) - Math.max(a.duprDoubles, a.duprSingles)
-      );
-      return list;
+      return getDuprLeaderboard("all", query, weeklyDuprPlayers);
     }
 
     // Hệ thống PVNA: Hợp nhất dữ liệu trực tiếp từ API PVNA (ưu tiên) và dữ liệu lưu sẵn
@@ -204,7 +177,7 @@ export function DuprPvnaLookupModal({
         Math.max(b.pvnaDoubles, b.pvnaSingles) - Math.max(a.pvnaDoubles, a.pvnaSingles)
     );
     return list;
-  }, [activeTab, query, livePvnaPlayers, liveDuprPlayers]);
+  }, [activeTab, query, livePvnaPlayers, weeklyDuprPlayers]);
 
   const handleChoosePlayer = (player: RatedPlayer, chosenScore: number) => {
     if (!onSelectPlayer) return;
@@ -331,13 +304,13 @@ export function DuprPvnaLookupModal({
           </div>
         )}
 
-        {/* Thanh ghi chú DUPR quốc tế */}
+        {/* Thanh ghi chú DUPR tự động cập nhật hàng tuần */}
         {activeTab === "dupr" && (
           <div className="flex items-center justify-between gap-2 px-3.5 py-1.5 bg-secondary/20 border-b border-line/10 text-[10.5px] text-line/70">
             <span className="truncate">
-              {duprRequiresAuth && liveDuprPlayers.length === 0
-                ? "Kho DUPR nội bộ (Cổng DUPR quốc tế yêu cầu cấp quyền đối tác để tìm trực tuyến)"
-                : "Đồng bộ từ hệ thống DUPR quốc tế (dashboard.dupr.com)"}
+              {duprUpdatedAt
+                ? `Tự động cập nhật hàng tuần · ${new Date(duprUpdatedAt).toLocaleDateString("vi-VN")}`
+                : "Bảng điểm DUPR tự động cập nhật hàng tuần"}
             </span>
             <span className="font-semibold text-[#0a3320] shrink-0">{results.length} VĐV</span>
           </div>
@@ -359,9 +332,7 @@ export function DuprPvnaLookupModal({
                   </p>
                   <p className="mt-1 text-line/50 text-[11px]">
                     {query
-                      ? activeTab === "dupr" && duprRequiresAuth
-                        ? "Không tìm thấy trong danh sách DUPR nội bộ. Hệ thống DUPR (dupr.com) hiện khóa tìm kiếm công khai cho ứng dụng bên thứ 3 nếu chưa cấp quyền đối tác."
-                        : "VĐV này chưa có trong cơ sở dữ liệu hệ thống."
+                      ? "VĐV này chưa có trong danh sách điểm trình hiện tại."
                       : "Chưa có vận động viên nào trong danh mục này."}
                   </p>
                 </>

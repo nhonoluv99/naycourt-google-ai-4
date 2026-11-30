@@ -204,6 +204,27 @@ export type TEvent = {
   mlpRankingCriteria?: MlpRankingCriterion[];
 };
 
+export type CourtOverlayConfig = {
+  matchId?: string;
+  showHud?: boolean;
+  hudPosition?: string;
+  hudX?: number;
+  hudY?: number;
+  hudScale?: number;
+  hudHeaderBg?: string;
+  hudHeaderText?: string;
+  hudBg?: string;
+  hudRowAltBg?: string;
+  hudTextColor?: string;
+  hudBorderColor?: string;
+  hudScoreBg?: string;
+  hudScoreText?: string;
+  hudAccentColor?: string;
+  hudOpacity?: number;
+  hudScoreMatchRow?: boolean;
+  updatedAt?: number;
+};
+
 export type TournamentState = {
   name: string;
   date: string;
@@ -225,6 +246,8 @@ export type TournamentState = {
   koLocked?: Record<string, boolean>;
   /** Thứ tự ưu tiên tính bảng xếp hạng của giải: Mặc định: Điểm -> Hiệu số -> Đối đầu -> Bốc thăm */
   rankingCriteria?: RankingCriterion[];
+  /** Cấu hình Overlay Livestream cố định theo từng sân */
+  courtOverlays?: Record<string, CourtOverlayConfig>;
   /** ID giải đấu trên đám mây (nếu có) */
   id?: string;
   /** Danh sách cộng tác viên được mời điều hành / xem giải */

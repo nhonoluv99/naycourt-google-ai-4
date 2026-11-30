@@ -42,6 +42,7 @@ import {
   getMatchEntryA,
   getMatchEntryB,
   useTournament,
+  type CourtOverlayConfig,
   type Match,
   type TournamentState,
 } from "@/lib/tournament-store";
@@ -116,6 +117,7 @@ interface LocalLivestreamConfig extends HudThemeColors {
   selectedEventId: string;
   selectedRoundKey: string;
   selectedMatchId: string;
+  selectedCourt: string;
 }
 
 const DEFAULT_HUD_THEME: HudThemeColors = {
@@ -206,6 +208,7 @@ const DEFAULT_CONFIG: LocalLivestreamConfig = {
   selectedEventId: "",
   selectedRoundKey: "all",
   selectedMatchId: "",
+  selectedCourt: "",
   ...DEFAULT_HUD_THEME,
 };
 
@@ -232,6 +235,39 @@ function getCornerNormCoords(pos: HudPosition, curX = 0, curY = 0): { xNorm: num
   }
 }
 
+let hudMeasureCtx: CanvasRenderingContext2D | null = null;
+
+function measureCompactHudWidth(teamAName: string, teamBName: string, isPortrait: boolean): number {
+  const brandColW = 104;
+  const scoreColW = 66;
+  const minTeamW = 176;
+  const maxTeamW = isPortrait ? 310 : 290;
+
+  const names = [teamAName?.trim() || "Đội 1", teamBName?.trim() || "Đội 2"];
+  let maxNameW = 0;
+
+  if (typeof document !== "undefined") {
+    if (!hudMeasureCtx) {
+      const c = document.createElement("canvas");
+      hudMeasureCtx = c.getContext("2d");
+    }
+    if (hudMeasureCtx) {
+      hudMeasureCtx.font = '700 18.5px "Be Vietnam Pro", sans-serif';
+      for (const n of names) {
+        maxNameW = Math.max(maxNameW, hudMeasureCtx.measureText(n).width);
+      }
+    }
+  }
+  if (maxNameW <= 0) {
+    maxNameW = Math.max(...names.map((n) => n.length * 10.2));
+  }
+
+  // 14px lề trái + 32px chừa tối đa 2 chấm giao bóng + 12px lề phải trước cột điểm
+  const idealTeamW = Math.ceil(maxNameW + 58);
+  const teamColW = Math.min(maxTeamW, Math.max(minTeamW, idealTeamW));
+  return brandColW + teamColW + scoreColW;
+}
+
 function getHudGeometry(
   w: number,
   h: number,
@@ -239,14 +275,17 @@ function getHudGeometry(
   hudX: number,
   hudY: number,
   hudScale = 1,
+  teamAName = "",
+  teamBName = "",
 ) {
   const isPortrait = h > w;
   const baseScale = isPortrait ? w / 720 : w / 1280;
   const clampedHudScale = Math.min(1.75, Math.max(0.55, Number.isFinite(hudScale) ? hudScale : 1));
   const pad = Math.round(24 * baseScale);
-  const maxBoxScale = isPortrait ? (w - pad * 2) / 580 : (w - pad * 2) / 540;
+  const baseBoxW = measureCompactHudWidth(teamAName, teamBName, isPortrait);
+  const maxBoxScale = (w - pad * 2) / baseBoxW;
   const scale = Math.min(baseScale * clampedHudScale, maxBoxScale);
-  const boxW = isPortrait ? Math.round(580 * scale) : Math.round(540 * scale);
+  const boxW = Math.round(baseBoxW * scale);
   const headerH = Math.round(30 * scale);
   const rowH = Math.round(44 * scale);
   const totalH = headerH + rowH * 2;
@@ -260,6 +299,7 @@ function getHudGeometry(
   return {
     isPortrait,
     baseScale,
+    baseBoxW,
     hudScale: clampedHudScale,
     scale,
     pad,
@@ -462,6 +502,7 @@ function LivestreamPage() {
     currentRole,
     user,
     activeTournamentId,
+    update,
     loadTournament,
     saveCurrentToArchive,
   } = useTournament();
@@ -487,7 +528,10 @@ function LivestreamPage() {
   const overlayCourtParam = urlParams.get("court") || "";
   const overlayMatchParam = urlParams.get("match") || "";
   const overlayBgParam = urlParams.get("bg") === "green" ? "green" : "transparent";
-  const rawPosParam = urlParams.get("pos") || "top-left";
+  const overlayChannelKey = overlayCourtParam || "__default__";
+  const syncedCourtOverlay = state.courtOverlays?.[overlayChannelKey];
+
+  const rawPosParam = syncedCourtOverlay?.hudPosition || urlParams.get("pos") || "top-left";
   const overlayPosParam: HudPosition =
     rawPosParam === "top-center" ||
     rawPosParam === "top-right" ||
@@ -498,37 +542,80 @@ function LivestreamPage() {
       ? rawPosParam
       : "top-left";
   const overlayXParam = (() => {
-    const n = Number(urlParams.get("x"));
+    const n =
+      typeof syncedCourtOverlay?.hudX === "number"
+        ? syncedCourtOverlay.hudX
+        : Number(urlParams.get("x"));
     return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0;
   })();
   const overlayYParam = (() => {
-    const n = Number(urlParams.get("y"));
+    const n =
+      typeof syncedCourtOverlay?.hudY === "number"
+        ? syncedCourtOverlay.hudY
+        : Number(urlParams.get("y"));
     return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0;
   })();
   const overlayScaleParam = (() => {
-    const n = Number(urlParams.get("sc"));
+    const n =
+      typeof syncedCourtOverlay?.hudScale === "number"
+        ? syncedCourtOverlay.hudScale
+        : Number(urlParams.get("sc"));
     return Number.isFinite(n) ? Math.min(1.75, Math.max(0.55, n)) : 1;
   })();
+  const overlayShowHud = syncedCourtOverlay?.showHud !== false;
 
   const overlayTheme = useMemo<HudThemeColors>(() => {
-    const rawOp = Number(urlParams.get("op"));
+    const rawOp =
+      typeof syncedCourtOverlay?.hudOpacity === "number"
+        ? syncedCourtOverlay.hudOpacity
+        : Number(urlParams.get("op"));
     return {
-      hudHeaderBg: sanitizeHexColor(urlParams.get("hBg"), DEFAULT_HUD_THEME.hudHeaderBg),
-      hudHeaderText: sanitizeHexColor(urlParams.get("hTxt"), DEFAULT_HUD_THEME.hudHeaderText),
-      hudBg: sanitizeHexColor(urlParams.get("r1Bg"), DEFAULT_HUD_THEME.hudBg),
-      hudRowAltBg: sanitizeHexColor(urlParams.get("r2Bg"), DEFAULT_HUD_THEME.hudRowAltBg),
-      hudTextColor: sanitizeHexColor(urlParams.get("txt"), DEFAULT_HUD_THEME.hudTextColor),
-      hudBorderColor: sanitizeHexColor(urlParams.get("bdr"), DEFAULT_HUD_THEME.hudBorderColor),
-      hudScoreBg: sanitizeHexColor(urlParams.get("sBg"), DEFAULT_HUD_THEME.hudScoreBg),
-      hudScoreText: sanitizeHexColor(urlParams.get("sTxt"), DEFAULT_HUD_THEME.hudScoreText),
-      hudAccentColor: sanitizeHexColor(urlParams.get("acc"), DEFAULT_HUD_THEME.hudAccentColor),
+      hudHeaderBg: sanitizeHexColor(
+        syncedCourtOverlay?.hudHeaderBg || urlParams.get("hBg"),
+        DEFAULT_HUD_THEME.hudHeaderBg,
+      ),
+      hudHeaderText: sanitizeHexColor(
+        syncedCourtOverlay?.hudHeaderText || urlParams.get("hTxt"),
+        DEFAULT_HUD_THEME.hudHeaderText,
+      ),
+      hudBg: sanitizeHexColor(
+        syncedCourtOverlay?.hudBg || urlParams.get("r1Bg"),
+        DEFAULT_HUD_THEME.hudBg,
+      ),
+      hudRowAltBg: sanitizeHexColor(
+        syncedCourtOverlay?.hudRowAltBg || urlParams.get("r2Bg"),
+        DEFAULT_HUD_THEME.hudRowAltBg,
+      ),
+      hudTextColor: sanitizeHexColor(
+        syncedCourtOverlay?.hudTextColor || urlParams.get("txt"),
+        DEFAULT_HUD_THEME.hudTextColor,
+      ),
+      hudBorderColor: sanitizeHexColor(
+        syncedCourtOverlay?.hudBorderColor || urlParams.get("bdr"),
+        DEFAULT_HUD_THEME.hudBorderColor,
+      ),
+      hudScoreBg: sanitizeHexColor(
+        syncedCourtOverlay?.hudScoreBg || urlParams.get("sBg"),
+        DEFAULT_HUD_THEME.hudScoreBg,
+      ),
+      hudScoreText: sanitizeHexColor(
+        syncedCourtOverlay?.hudScoreText || urlParams.get("sTxt"),
+        DEFAULT_HUD_THEME.hudScoreText,
+      ),
+      hudAccentColor: sanitizeHexColor(
+        syncedCourtOverlay?.hudAccentColor || urlParams.get("acc"),
+        DEFAULT_HUD_THEME.hudAccentColor,
+      ),
       hudOpacity:
         Number.isFinite(rawOp) && rawOp >= 20 && rawOp <= 100
           ? rawOp
           : DEFAULT_HUD_THEME.hudOpacity,
-      hudScoreMatchRow: urlParams.get("sMatch") === "1",
+      hudScoreMatchRow:
+        typeof syncedCourtOverlay?.hudScoreMatchRow === "boolean"
+          ? syncedCourtOverlay.hudScoreMatchRow
+          : urlParams.get("sMatch") === "1",
     };
-  }, [urlParams]);
+  }, [urlParams, syncedCourtOverlay]);
 
   const [config, setConfig] = useState<LocalLivestreamConfig>(loadSavedConfig);
   const [showKey, setShowKey] = useState(false);
@@ -590,6 +677,45 @@ function LivestreamPage() {
       document.body.style.background = prevBodyBg;
     };
   }, [isOverlayMode, overlayBgParam]);
+
+  const overlayCardRef = useRef<HTMLDivElement | null>(null);
+  const [overlayViewport, setOverlayViewport] = useState<{ w: number; h: number }>(() =>
+    typeof window !== "undefined"
+      ? { w: window.innerWidth, h: window.innerHeight }
+      : { w: 1280, h: 720 },
+  );
+  const [overlayCardSize, setOverlayCardSize] = useState<{ w: number; h: number }>({
+    w: 360,
+    h: 126,
+  });
+
+  useEffect(() => {
+    if (!isOverlayMode || typeof window === "undefined") return;
+    const syncViewport = () => {
+      setOverlayViewport({ w: window.innerWidth, h: window.innerHeight });
+    };
+    syncViewport();
+    window.addEventListener("resize", syncViewport);
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && overlayCardRef.current) {
+      observer = new ResizeObserver((entries) => {
+        const rect = entries[0]?.contentRect;
+        if (rect && rect.width > 0 && rect.height > 0) {
+          setOverlayCardSize({
+            w: Math.round(rect.width),
+            h: Math.round(rect.height),
+          });
+        }
+      });
+      observer.observe(overlayCardRef.current);
+    }
+
+    return () => {
+      window.removeEventListener("resize", syncViewport);
+      observer?.disconnect();
+    };
+  }, [isOverlayMode]);
 
   const [matchDropdownOpen, setMatchDropdownOpen] = useState(false);
   const [matchSearchQuery, setMatchSearchQuery] = useState("");
@@ -684,6 +810,10 @@ function LivestreamPage() {
   const activeMatch = useMemo<Match | undefined>(() => {
     const matches = state.matches || [];
     if (isOverlayMode) {
+      if (syncedCourtOverlay?.matchId) {
+        const syncedMatch = matches.find((m) => m.id === syncedCourtOverlay.matchId);
+        if (syncedMatch) return syncedMatch;
+      }
       if (overlayMatchParam) {
         return matches.find((m) => m.id === overlayMatchParam);
       }
@@ -703,7 +833,15 @@ function LivestreamPage() {
       if (exactInList) return exactInList;
     }
     return matchesList[0] ?? matches.find((m) => m.status === "live") ?? matches[0];
-  }, [state.matches, isOverlayMode, overlayMatchParam, overlayCourtParam, config.selectedMatchId, matchesList]);
+  }, [
+    state.matches,
+    isOverlayMode,
+    syncedCourtOverlay?.matchId,
+    overlayMatchParam,
+    overlayCourtParam,
+    config.selectedMatchId,
+    matchesList,
+  ]);
 
   const snapshot = useMemo<BroadcastSnapshot>(() => {
     if (!activeMatch) {
@@ -819,7 +957,155 @@ function LivestreamPage() {
   const [relayReady, setRelayReady] = useState<boolean | null>(null);
   const [confirmStopOpen, setConfirmStopOpen] = useState(false);
   const [copiedOverlay, setCopiedOverlay] = useState(false);
-  const [guideOpen, setGuideOpen] = useState(false);
+
+  const buildStudioCourtOverlayPayload = useCallback(
+    (cfg: LocalLivestreamConfig, matchIdOverride?: string): CourtOverlayConfig => ({
+      matchId: matchIdOverride ?? (activeMatch?.id || cfg.selectedMatchId || ""),
+      showHud: cfg.showHud,
+      hudPosition: cfg.hudPosition,
+      hudX: Number((cfg.hudX ?? 0).toFixed(4)),
+      hudY: Number((cfg.hudY ?? 0).toFixed(4)),
+      hudScale: Number((cfg.hudScale ?? 1).toFixed(2)),
+      hudHeaderBg: cfg.hudHeaderBg,
+      hudHeaderText: cfg.hudHeaderText,
+      hudBg: cfg.hudBg,
+      hudRowAltBg: cfg.hudRowAltBg,
+      hudTextColor: cfg.hudTextColor,
+      hudBorderColor: cfg.hudBorderColor,
+      hudScoreBg: cfg.hudScoreBg,
+      hudScoreText: cfg.hudScoreText,
+      hudAccentColor: cfg.hudAccentColor,
+      hudOpacity: cfg.hudOpacity,
+      hudScoreMatchRow: cfg.hudScoreMatchRow,
+    }),
+    [activeMatch?.id],
+  );
+
+  const syncCourtOverlayToTournament = useCallback(
+    (cfg: LocalLivestreamConfig, matchIdOverride?: string) => {
+      if (isOverlayMode || isReadOnly) return;
+      const hasTournamentData =
+        Boolean(activeTournamentId || state.id) ||
+        (state.matches?.length ?? 0) > 0 ||
+        (state.events?.length ?? 0) > 0 ||
+        Boolean(state.name?.trim());
+      if (!hasTournamentData) return;
+
+      const channelKey = cfg.selectedCourt || "__default__";
+      const nextPayload = buildStudioCourtOverlayPayload(cfg, matchIdOverride);
+      const existing = state.courtOverlays?.[channelKey];
+      const stripTs = (obj?: CourtOverlayConfig) => {
+        if (!obj) return null;
+        const { updatedAt: _omit, ...rest } = obj;
+        return rest;
+      };
+      if (JSON.stringify(stripTs(existing)) === JSON.stringify(nextPayload)) {
+        return;
+      }
+
+      update({
+        courtOverlays: {
+          ...(state.courtOverlays || {}),
+          [channelKey]: {
+            ...nextPayload,
+            updatedAt: Date.now(),
+          },
+        },
+      });
+    },
+    [
+      isOverlayMode,
+      isReadOnly,
+      activeTournamentId,
+      state.id,
+      state.matches,
+      state.events,
+      state.name,
+      state.courtOverlays,
+      buildStudioCourtOverlayPayload,
+      update,
+    ],
+  );
+
+  // Tự động đồng bộ trận đấu & toàn bộ cài đặt Overlay lên Firestore cho Link cố định của sân đang chọn
+  useEffect(() => {
+    if (isOverlayMode || isReadOnly) return;
+    const timer = setTimeout(() => {
+      syncCourtOverlayToTournament(config);
+    }, 220);
+    return () => clearTimeout(timer);
+  }, [
+    isOverlayMode,
+    isReadOnly,
+    config,
+    activeMatch?.id,
+    syncCourtOverlayToTournament,
+  ]);
+
+  const handleSelectOverlayCourt = (nextCourt: string) => {
+    const channelKey = nextCourt || "__default__";
+    const saved = state.courtOverlays?.[channelKey];
+    const courtMatches = nextCourt
+      ? (state.matches || []).filter((m) => m.court === nextCourt)
+      : [];
+    const fallbackCourtMatch =
+      courtMatches.find((m) => m.status === "live") ??
+      courtMatches.find((m) => m.status === "pending") ??
+      courtMatches[0];
+    const targetMatchId =
+      saved?.matchId && (state.matches || []).some((m) => m.id === saved.matchId)
+        ? saved.matchId
+        : fallbackCourtMatch?.id || config.selectedMatchId;
+
+    setConfig((c) => {
+      const nextPosRaw = saved?.hudPosition;
+      const nextPos: HudPosition =
+        nextPosRaw === "top-left" ||
+        nextPosRaw === "top-center" ||
+        nextPosRaw === "top-right" ||
+        nextPosRaw === "bottom-left" ||
+        nextPosRaw === "bottom-center" ||
+        nextPosRaw === "bottom-right" ||
+        nextPosRaw === "custom"
+          ? nextPosRaw
+          : c.hudPosition;
+
+      return {
+        ...c,
+        selectedCourt: nextCourt,
+        ...(targetMatchId
+          ? {
+              selectedEventId: "all",
+              selectedRoundKey: "all",
+              selectedMatchId: targetMatchId,
+            }
+          : {}),
+        ...(saved
+          ? {
+              showHud: typeof saved.showHud === "boolean" ? saved.showHud : c.showHud,
+              hudPosition: nextPos,
+              hudX: typeof saved.hudX === "number" ? saved.hudX : c.hudX,
+              hudY: typeof saved.hudY === "number" ? saved.hudY : c.hudY,
+              hudScale: typeof saved.hudScale === "number" ? saved.hudScale : c.hudScale,
+              hudHeaderBg: saved.hudHeaderBg || c.hudHeaderBg,
+              hudHeaderText: saved.hudHeaderText || c.hudHeaderText,
+              hudBg: saved.hudBg || c.hudBg,
+              hudRowAltBg: saved.hudRowAltBg || c.hudRowAltBg,
+              hudTextColor: saved.hudTextColor || c.hudTextColor,
+              hudBorderColor: saved.hudBorderColor || c.hudBorderColor,
+              hudScoreBg: saved.hudScoreBg || c.hudScoreBg,
+              hudScoreText: saved.hudScoreText || c.hudScoreText,
+              hudAccentColor: saved.hudAccentColor || c.hudAccentColor,
+              hudOpacity: typeof saved.hudOpacity === "number" ? saved.hudOpacity : c.hudOpacity,
+              hudScoreMatchRow:
+                typeof saved.hudScoreMatchRow === "boolean"
+                  ? saved.hudScoreMatchRow
+                  : c.hudScoreMatchRow,
+            }
+          : {}),
+      };
+    });
+  };
 
   // ---------------- ĐĂNG NHẬP YOUTUBE / FACEBOOK & TỰ LẤY KHÓA LUỒNG ----------------
   interface YouTubeStreamOption {
@@ -1399,7 +1685,16 @@ function LivestreamPage() {
 
       // 2. Scoreboard Broadcast HUD overlay
       if (cfg.showHud) {
-        const geom = getHudGeometry(w, h, cfg.hudPosition, cfg.hudX, cfg.hudY, cfg.hudScale);
+        const geom = getHudGeometry(
+          w,
+          h,
+          cfg.hudPosition,
+          cfg.hudX,
+          cfg.hudY,
+          cfg.hudScale,
+          snap.teamAName,
+          snap.teamBName,
+        );
         const { scale, boxW, headerH, rowH, totalH, x, y } = geom;
         const opacityAlpha = Math.min(1, Math.max(0.2, (cfg.hudOpacity ?? 96) / 100));
 
@@ -1427,23 +1722,23 @@ function LivestreamPage() {
         const headerText = headerParts.join(" · ") || "NẢY COURT LIVE";
 
         ctx.fillStyle = cfg.hudHeaderText;
-        ctx.font = `700 ${Math.round(12.5 * scale)}px "Space Grotesk", "Be Vietnam Pro", sans-serif`;
+        ctx.font = `700 ${Math.round(12 * scale)}px "Space Grotesk", "Be Vietnam Pro", sans-serif`;
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
         ctx.fillText(
-          truncateTextToWidth(ctx, headerText.toUpperCase(), boxW - 120 * scale),
+          truncateTextToWidth(ctx, headerText.toUpperCase(), boxW - 108 * scale),
           x + 12 * scale,
           y + headerH / 2 + 0.5,
         );
 
         // Brand tag on top right — italicized like the header logo
         ctx.fillStyle = cfg.hudAccentColor;
-        ctx.font = `italic 700 ${Math.round(12.5 * scale)}px "Verdana", "Space Grotesk", sans-serif`;
+        ctx.font = `italic 700 ${Math.round(12 * scale)}px "Verdana", "Space Grotesk", sans-serif`;
         ctx.textAlign = "right";
         ctx.fillText("NẢY COURT", x + boxW - 12 * scale, y + headerH / 2 + 0.5);
 
         // Left Brand Block (Orange P badge + naycourt.ai.studio) spanning both rows
-        const brandColW = Math.round(106 * scale);
+        const brandColW = Math.round(104 * scale);
         const bodyY = y + headerH;
         const bodyH = rowH * 2;
         ctx.fillStyle = hexToRgba(cfg.hudRowAltBg, opacityAlpha);
@@ -1470,12 +1765,8 @@ function LivestreamPage() {
         ctx.textBaseline = "middle";
         ctx.fillText("naycourt.ai.studio", x + brandColW / 2, badgeY + badgeSize + Math.round(14 * scale));
 
-        // Vertical divider after brand block
-        ctx.fillStyle = hexToRgba(cfg.hudBorderColor, 0.28);
-        ctx.fillRect(x + brandColW, bodyY, Math.max(1, scale), bodyH);
-
         // Helper for team rows
-        const scoreColW = Math.round(72 * scale);
+        const scoreColW = Math.round(66 * scale);
         const teamAreaX = x + brandColW;
         const teamAreaW = boxW - brandColW - scoreColW;
         const drawTeamRow = (
@@ -1488,12 +1779,6 @@ function LivestreamPage() {
           const rowHex = rowIdx === 0 ? cfg.hudBg : cfg.hudRowAltBg;
           ctx.fillStyle = hexToRgba(rowHex, opacityAlpha);
           ctx.fillRect(teamAreaX, ry, teamAreaW, rowH);
-
-          // Divider between team rows
-          if (rowIdx === 1) {
-            ctx.fillStyle = hexToRgba(cfg.hudBorderColor, 0.28);
-            ctx.fillRect(teamAreaX, ry, boxW - brandColW, Math.max(1, scale));
-          }
 
           // Team name + serve indicator dot(s) after team name (1 circle = lượt 1, 2 circles = lượt 2)
           const nameOffsetX = teamAreaX + 14 * scale;
@@ -1553,14 +1838,16 @@ function LivestreamPage() {
         drawTeamRow(0, snap.teamAName, snap.scoreA, snap.serveTeam === 0);
         drawTeamRow(1, snap.teamBName, snap.scoreB, snap.serveTeam === 1);
 
-        // Thin inner dividers matching team-row separator:
+        // Thin inner dividers drawn AFTER rows & score boxes so they stay crisp across both team names & score boxes:
         // 1. Horizontal line under top header strip
         // 2. Vertical line between Brand block and Team rows
+        // 3. Horizontal line between Team 1 / Team 2 AND Score 1 / Score 2
         const innerStroke = hexToRgba(cfg.hudBorderColor, 0.28);
         const lineThick = Math.max(1, scale);
         ctx.fillStyle = innerStroke;
         ctx.fillRect(x, bodyY, boxW, lineThick);
         ctx.fillRect(x + brandColW, bodyY, lineThick, bodyH);
+        ctx.fillRect(teamAreaX, bodyY + rowH, boxW - brandColW, lineThick);
         ctx.restore();
 
         // Crisp border around HUD with user-selected border color
@@ -1970,64 +2257,21 @@ function LivestreamPage() {
       params.set("overlay", "1");
       const tid = tourIdOverride || activeTournamentId || state.id;
       if (tid) params.set("live", tid);
-      const targetMatchId = isOverlayMode
-        ? overlayMatchParam
-        : activeMatch?.id || config.selectedMatchId;
-      if (targetMatchId) params.set("match", targetMatchId);
+      if (config.selectedCourt) {
+        params.set("court", config.selectedCourt);
+      }
       params.set("bg", "transparent");
-      params.set("pos", config.hudPosition);
-      if (config.hudPosition === "custom") {
-        params.set("x", config.hudX.toFixed(3));
-        params.set("y", config.hudY.toFixed(3));
-      }
-      if (Math.abs((config.hudScale ?? 1) - 1) > 0.01) {
-        params.set("sc", (config.hudScale ?? 1).toFixed(2));
-      }
-      params.set("hBg", config.hudHeaderBg);
-      params.set("hTxt", config.hudHeaderText);
-      params.set("r1Bg", config.hudBg);
-      params.set("r2Bg", config.hudRowAltBg);
-      params.set("txt", config.hudTextColor);
-      params.set("bdr", config.hudBorderColor);
-      params.set("sBg", config.hudScoreBg);
-      params.set("sTxt", config.hudScoreText);
-      params.set("acc", config.hudAccentColor);
-      params.set("op", String(config.hudOpacity));
-      if (config.hudScoreMatchRow) {
-        params.set("sMatch", "1");
-      }
       return `${window.location.origin}/#/livestream?${params.toString()}`;
     },
-    [
-      activeTournamentId,
-      state.id,
-      isOverlayMode,
-      overlayMatchParam,
-      activeMatch?.id,
-      config.selectedMatchId,
-      config.hudPosition,
-      config.hudX,
-      config.hudY,
-      config.hudScale,
-      config.hudHeaderBg,
-      config.hudHeaderText,
-      config.hudBg,
-      config.hudRowAltBg,
-      config.hudTextColor,
-      config.hudBorderColor,
-      config.hudScoreBg,
-      config.hudScoreText,
-      config.hudAccentColor,
-      config.hudOpacity,
-      config.hudScoreMatchRow,
-    ],
+    [activeTournamentId, state.id, config.selectedCourt],
   );
 
   const overlayUrl = useMemo(() => buildOverlayUrl(), [buildOverlayUrl]);
 
   const ensurePublishedOverlayUrl = async (): Promise<string> => {
+    syncCourtOverlayToTournament(config);
     let tid = activeTournamentId || state.id;
-    if (!tid && user && !isReadOnly) {
+    if (!tid && !isReadOnly) {
       try {
         const savedId = await saveCurrentToArchive();
         if (savedId) tid = savedId;
@@ -2041,7 +2285,11 @@ function LivestreamPage() {
     try {
       await navigator.clipboard.writeText(finalUrl);
       setCopiedOverlay(true);
-      toast.success("Đã sao chép Link Overlay bảng tỉ số!");
+      toast.success(
+        config.selectedCourt
+          ? `Đã sao chép Link Overlay cố định cho ${config.selectedCourt}!`
+          : "Đã sao chép Link Overlay bảng tỉ số!",
+      );
       setTimeout(() => setCopiedOverlay(false), 2000);
     } catch {
       toast.error("Không sao chép được tự động, hãy chọn và copy thủ công.");
@@ -2050,12 +2298,44 @@ function LivestreamPage() {
 
   // ---------------- 1. CHẾ ĐỘ OVERLAY CHROME-LESS CHO PRISM / OBS ----------------
   if (isOverlayMode) {
+    if (!overlayShowHud) {
+      return (
+        <div
+          className="relative min-h-screen w-full overflow-hidden"
+          style={{
+            backgroundColor: overlayBgParam === "green" ? "#00b14f" : "transparent",
+          }}
+        />
+      );
+    }
     const opAlpha = Math.min(1, Math.max(0.2, overlayTheme.hudOpacity / 100));
     const headerParts = [
       snapshot.tournamentName,
       snapshot.eventName,
       snapshot.stageLabel,
     ].filter(Boolean);
+
+    const isPortraitVp = overlayViewport.h > overlayViewport.w;
+    const autoVpScale = isPortraitVp
+      ? overlayViewport.w >= 820
+        ? overlayViewport.w / 720
+        : 1
+      : overlayViewport.w >= 1400
+        ? overlayViewport.w / 1280
+        : 1;
+    const maxFitScale = Math.max(0.55, (overlayViewport.w - 32) / 368);
+    const s = Math.max(0.55, Math.min(3, Math.min(autoVpScale * overlayScaleParam, maxFitScale)));
+
+    const pad = Math.round(24 * s);
+    const outerBorderPx = Math.max(2, Math.round(2 * s));
+    const innerLinePx = Math.max(1, Math.round(1 * s));
+    const cardRadius = Math.round(12 * s);
+    const brandColW = Math.round(108 * s);
+    const logoBoxSize = Math.round(36 * s);
+    const logoRadius = Math.round(8 * s);
+    const scoreColW = Math.round(68 * s);
+    const teamMinW = Math.round(180 * s);
+    const dotSize = Math.max(7, Math.round(10 * s));
 
     const isCustomPos = overlayPosParam === "custom";
     const cornerFlexClass =
@@ -2071,44 +2351,42 @@ function LivestreamPage() {
                 ? "justify-end items-end"
                 : "justify-start items-start";
 
-    const scaleOrigin = isCustomPos
-      ? `${overlayXParam * 100}% ${overlayYParam * 100}%`
-      : overlayPosParam === "top-center"
-        ? "top center"
-        : overlayPosParam === "top-right"
-          ? "top right"
-          : overlayPosParam === "bottom-left"
-            ? "bottom left"
-            : overlayPosParam === "bottom-center"
-              ? "bottom center"
-              : overlayPosParam === "bottom-right"
-                ? "bottom right"
-                : "top left";
+    const customLeft = Math.round(
+      pad + overlayXParam * Math.max(0, overlayViewport.w - pad * 2 - overlayCardSize.w),
+    );
+    const customTop = Math.round(
+      pad + overlayYParam * Math.max(0, overlayViewport.h - pad * 2 - overlayCardSize.h),
+    );
 
     const overlayCard = (
       <div
-        className="w-full max-w-[520px] overflow-hidden rounded-xl shadow-2xl"
+        ref={overlayCardRef}
+        className="w-fit overflow-hidden"
         style={{
-          border: `2px solid ${hexToRgba(overlayTheme.hudBorderColor, 0.72)}`,
+          minWidth: `${Math.round(356 * s)}px`,
+          maxWidth: `${Math.min(Math.round(520 * s), Math.max(300, overlayViewport.w - pad * 2))}px`,
+          borderRadius: `${cardRadius}px`,
+          border: `${outerBorderPx}px solid ${hexToRgba(overlayTheme.hudBorderColor, 0.84)}`,
           backgroundColor: hexToRgba(overlayTheme.hudHeaderBg, opAlpha),
-          transformOrigin: scaleOrigin,
+          boxShadow: `0 ${Math.round(4 * s)}px ${Math.round(12 * s)}px rgba(0, 0, 0, 0.24)`,
+          WebkitFontSmoothing: "antialiased",
+          textRendering: "geometricPrecision",
           ...(isCustomPos
             ? {
                 position: "absolute",
-                left: `${overlayXParam * 100}%`,
-                top: `${overlayYParam * 100}%`,
-                transform: `translate(-${overlayXParam * 100}%, -${overlayYParam * 100}%) scale(${overlayScaleParam})`,
+                left: `${customLeft}px`,
+                top: `${customTop}px`,
               }
-            : overlayScaleParam !== 1
-              ? {
-                  transform: `scale(${overlayScaleParam})`,
-                }
-              : {}),
+            : {}),
         }}
       >
         <div
-          className="flex items-center justify-between gap-3 px-3.5 py-1.5 text-[11px] font-bold uppercase tracking-wider"
+          className="flex items-center justify-between font-bold uppercase tracking-wider"
           style={{
+            gap: `${Math.round(12 * s)}px`,
+            padding: `${Math.round(6 * s)}px ${Math.round(14 * s)}px`,
+            fontSize: `${Math.round(12 * s)}px`,
+            lineHeight: 1.25,
             backgroundColor: hexToRgba(
               overlayTheme.hudHeaderBg,
               Math.min(1, opAlpha + 0.04),
@@ -2131,23 +2409,41 @@ function LivestreamPage() {
         <div
           className="flex items-stretch"
           style={{
-            borderTop: `1px solid ${hexToRgba(overlayTheme.hudBorderColor, 0.28)}`,
+            borderTop: `${innerLinePx}px solid ${hexToRgba(overlayTheme.hudBorderColor, 0.34)}`,
           }}
         >
           {/* Left Brand Block: Orange P logo + naycourt.ai.studio */}
           <div
-            className="flex w-[104px] shrink-0 flex-col items-center justify-center gap-1.5 px-2 py-2"
+            className="flex shrink-0 flex-col items-center justify-center"
             style={{
+              width: `${brandColW}px`,
+              gap: `${Math.round(6 * s)}px`,
+              padding: `${Math.round(8 * s)}px`,
               backgroundColor: hexToRgba(overlayTheme.hudRowAltBg, opAlpha),
-              borderRight: `1px solid ${hexToRgba(overlayTheme.hudBorderColor, 0.28)}`,
+              borderRight: `${innerLinePx}px solid ${hexToRgba(overlayTheme.hudBorderColor, 0.34)}`,
             }}
           >
-            <div className="grid size-9 place-items-center rounded-lg bg-[#e44c11]">
-              <span className="font-head text-lg font-extrabold leading-none text-white">P</span>
+            <div
+              className="grid place-items-center bg-[#e44c11]"
+              style={{
+                width: `${logoBoxSize}px`,
+                height: `${logoBoxSize}px`,
+                borderRadius: `${logoRadius}px`,
+              }}
+            >
+              <span
+                className="font-head font-extrabold leading-none text-white"
+                style={{ fontSize: `${Math.round(19 * s)}px` }}
+              >
+                P
+              </span>
             </div>
             <span
-              className="text-[10px] font-semibold leading-none tracking-tight"
-              style={{ color: overlayTheme.hudTextColor }}
+              className="font-bold leading-none tracking-tight"
+              style={{
+                fontSize: `${Math.round(10.5 * s)}px`,
+                color: overlayTheme.hudTextColor,
+              }}
             >
               naycourt.ai.studio
             </span>
@@ -2171,53 +2467,79 @@ function LivestreamPage() {
             ].map((row, idx) => (
               <div
                 key={idx}
-                className="grid grid-cols-[1fr_72px] items-stretch"
+                className="grid items-stretch"
                 style={{
-                  borderTop:
-                    idx === 1
-                      ? `1px solid ${hexToRgba(overlayTheme.hudBorderColor, 0.28)}`
-                      : undefined,
+                  gridTemplateColumns: `minmax(${teamMinW}px, 1fr) ${scoreColW}px`,
                 }}
               >
                 <div
-                  className="flex items-center gap-2 px-3.5 py-2.5 min-w-0"
+                  className="flex items-center min-w-0"
                   style={{
+                    gap: `${Math.round(8 * s)}px`,
+                    padding: `${Math.round(9 * s)}px ${Math.round(14 * s)}px`,
                     backgroundColor: hexToRgba(row.rowBg, opAlpha),
                     color: overlayTheme.hudTextColor,
+                    borderTop:
+                      idx === 1
+                        ? `${innerLinePx}px solid ${hexToRgba(overlayTheme.hudBorderColor, 0.34)}`
+                        : undefined,
                   }}
                 >
-                  <span className="truncate text-base font-bold">{row.name}</span>
+                  <span
+                    className="truncate font-bold"
+                    style={{
+                      fontSize: `${Math.round(17.5 * s)}px`,
+                      lineHeight: 1.2,
+                    }}
+                  >
+                    {row.name}
+                  </span>
                   {row.serving && (
                     <span
-                      className="inline-flex items-center gap-1 shrink-0"
+                      className="inline-flex items-center shrink-0"
+                      style={{ gap: `${Math.max(3, Math.round(4 * s))}px` }}
                       aria-label={
                         snapshot.serverNum === 2 ? "Lượt giao 2" : "Đang giao bóng"
                       }
                     >
                       <span
-                        className="size-2.5 rounded-full"
-                        style={{ backgroundColor: overlayTheme.hudAccentColor }}
+                        className="rounded-full"
+                        style={{
+                          width: `${dotSize}px`,
+                          height: `${dotSize}px`,
+                          backgroundColor: overlayTheme.hudAccentColor,
+                        }}
                       />
                       {snapshot.serverNum === 2 && (
                         <span
-                          className="size-2.5 rounded-full"
-                          style={{ backgroundColor: overlayTheme.hudAccentColor }}
+                          className="rounded-full"
+                          style={{
+                            width: `${dotSize}px`,
+                            height: `${dotSize}px`,
+                            backgroundColor: overlayTheme.hudAccentColor,
+                          }}
                         />
                       )}
                     </span>
                   )}
                 </div>
                 <div
-                  className="flex items-center justify-center font-head text-2xl font-extrabold tabular-nums"
+                  className="flex items-center justify-center font-head font-extrabold tabular-nums"
                   style={{
+                    fontSize: `${Math.round(25 * s)}px`,
+                    lineHeight: 1,
                     backgroundColor: overlayTheme.hudScoreMatchRow
                       ? hexToRgba(row.rowBg, opAlpha)
                       : hexToRgba(
                           row.serving ? overlayTheme.hudAccentColor : overlayTheme.hudScoreBg,
                           Math.min(1, opAlpha + 0.04),
                         ),
+                    borderTop:
+                      idx === 1
+                        ? `${innerLinePx}px solid ${hexToRgba(overlayTheme.hudBorderColor, 0.34)}`
+                        : undefined,
                     borderLeft: overlayTheme.hudScoreMatchRow
-                      ? `1px solid ${hexToRgba(overlayTheme.hudBorderColor, 0.28)}`
+                      ? `${innerLinePx}px solid ${hexToRgba(overlayTheme.hudBorderColor, 0.34)}`
                       : undefined,
                     color: overlayTheme.hudScoreText,
                   }}
@@ -2233,16 +2555,13 @@ function LivestreamPage() {
 
     return (
       <div
-        className={`min-h-screen w-full flex flex-col p-6 ${isCustomPos ? "" : cornerFlexClass}`}
+        className={`relative min-h-screen w-full overflow-hidden flex flex-col ${isCustomPos ? "" : cornerFlexClass}`}
         style={{
+          padding: isCustomPos ? 0 : `${pad}px`,
           backgroundColor: overlayBgParam === "green" ? "#00b14f" : "transparent",
         }}
       >
-        {isCustomPos ? (
-          <div className="relative flex-1 w-full min-h-[calc(100vh-3rem)]">{overlayCard}</div>
-        ) : (
-          overlayCard
-        )}
+        {overlayCard}
       </div>
     );
   }
@@ -2748,6 +3067,8 @@ function LivestreamPage() {
                     config.hudX,
                     config.hudY,
                     config.hudScale,
+                    snapshot.teamAName,
+                    snapshot.teamBName,
                   );
                   const updateHudScale = (next: number) => {
                     const clamped = Math.min(1.75, Math.max(0.55, Number(next.toFixed(2))));
@@ -2900,7 +3221,7 @@ function LivestreamPage() {
                           if (!rect || rect.width <= 0) return;
                           const dxCanvas = (e.clientX - resize.startClientX) * (profile.width / rect.width);
                           const dyCanvas = (e.clientY - resize.startClientY) * (profile.height / rect.width);
-                          const baseW = geom.isPortrait ? 580 * geom.baseScale : 540 * geom.baseScale;
+                          const baseW = geom.baseBoxW * geom.baseScale;
                           const deltaScale = (dxCanvas + dyCanvas * 1.4) / Math.max(120, baseW);
                           updateHudScale(resize.startScale + deltaScale);
                         }}
@@ -3293,23 +3614,7 @@ function LivestreamPage() {
                 <Video className="size-4 text-accent" />
                 <h2 className="font-head text-base font-bold text-ink">StreamKey</h2>
               </div>
-              <button
-                type="button"
-                onClick={() => setGuideOpen((v) => !v)}
-                className="text-xs font-bold text-accent hover:underline cursor-pointer"
-              >
-                {guideOpen ? "Ẩn hướng dẫn" : "Cách lấy Stream Key"}
-              </button>
             </div>
-
-            {guideOpen && (
-              <div className="rounded-xl bg-secondary/60 p-3 text-xs text-ink/85 space-y-1.5 border border-line/15">
-                <p className="font-bold text-[#0a3320]">3 bước lấy Stream Key trên Facebook:</p>
-                <p>1. Mở Facebook → chọn <strong>Video trực tiếp (Live Video)</strong> → <strong>Phát trực tiếp</strong>.</p>
-                <p>2. Ở phần nguồn phát, chọn <strong>Phần mềm phát trực tuyến (Streaming software)</strong>.</p>
-                <p>3. Bấm Sao chép <strong>Khóa luồng (Stream Key)</strong> dán xuống dưới rồi bấm <strong>Bắt đầu phát</strong>.</p>
-              </div>
-            )}
 
             <div className="flex flex-col gap-1.5">
               <span className="block text-xs font-semibold leading-4 text-line/75">Nền tảng phát</span>
@@ -3449,9 +3754,6 @@ function LivestreamPage() {
               <div className="rounded-xl border border-line/15 bg-secondary/40 p-3 space-y-2.5">
                 {!fbSessionToken ? (
                   <div className="space-y-2">
-                    <p className="text-xs font-semibold text-ink/85">
-                      Đăng nhập Facebook để tự lấy Khóa luồng (Trang cá nhân / Fanpage) & đọc bình luận:
-                    </p>
                     <button
                       type="button"
                       disabled={fbLoading || streamStatus === "live" || streamStatus === "connecting"}
@@ -3622,12 +3924,38 @@ function LivestreamPage() {
             </div>
           </div>
 
-          {/* Card 2: Link Overlay (mặc định nền trong suốt) */}
+          {/* Card 2: Link Overlay (cố định theo sân & tự đồng bộ trận/cài đặt) */}
           <div className="panel p-4 space-y-3">
-            <div className="flex items-center gap-2 border-b border-line/10 pb-2.5">
-              <Layers className="size-4 text-[#0a3320]" />
-              <h2 className="font-head text-base font-bold text-ink">Link Overlay</h2>
+            <div className="flex items-center justify-between gap-2 border-b border-line/10 pb-2.5">
+              <div className="flex items-center gap-2">
+                <Layers className="size-4 text-[#0a3320]" />
+                <h2 className="font-head text-base font-bold text-ink">Link Overlay</h2>
+              </div>
+              {config.selectedCourt && (
+                <span className="rounded-md bg-[#0a3320]/10 px-2 py-0.5 text-[11px] font-bold text-[#0a3320]">
+                  {config.selectedCourt}
+                </span>
+              )}
             </div>
+
+            <label className="block space-y-1">
+              <span className="text-xs font-semibold text-line/75">
+                Cố định Overlay theo sân
+              </span>
+              <select
+                value={config.selectedCourt}
+                onChange={(e) => handleSelectOverlayCourt(e.target.value)}
+                className="field !py-2 text-xs font-semibold"
+                aria-label="Chọn sân cố định cho Link Overlay"
+              >
+                <option value="">Mặc định (theo Studio hiện tại)</option>
+                {(state.courts || []).map((courtName) => (
+                  <option key={courtName} value={courtName}>
+                    {courtName}
+                  </option>
+                ))}
+              </select>
+            </label>
 
             <div className="flex items-center gap-2">
               <input
@@ -3653,7 +3981,8 @@ function LivestreamPage() {
               target="_blank"
               rel="noreferrer"
               onClick={() => {
-                if (!(activeTournamentId || state.id) && user && !isReadOnly) {
+                syncCourtOverlayToTournament(config);
+                if (!(activeTournamentId || state.id) && !isReadOnly) {
                   void saveCurrentToArchive();
                 }
               }}

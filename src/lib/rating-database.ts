@@ -1437,11 +1437,42 @@ function matchesQuery(player: RatedPlayer, normQuery: string): boolean {
 }
 
 /**
- * Tra cứu bảng xếp hạng DUPR lưu sẵn
+ * Tra cứu bảng xếp hạng DUPR (hợp nhất danh sách chuẩn và bản cập nhật tự động hàng tuần)
  */
-export function getDuprLeaderboard(mode: "all" | "doi" | "don" = "all", query = ""): RatedPlayer[] {
+export function getDuprLeaderboard(
+  mode: "all" | "doi" | "don" = "all",
+  query = "",
+  weeklyPlayers: RatedPlayer[] = []
+): RatedPlayer[] {
+  const merged = new Map<string, RatedPlayer>();
+
+  for (const p of OFFICIAL_DUPR_PLAYERS) {
+    if (!p.isDuprPlayer) continue;
+    const key = p.duprId
+      ? `id_${p.duprId.toUpperCase()}`
+      : `name_${p.gender}_${normalizeVietnamese(p.name)}`;
+    merged.set(key, { ...p });
+  }
+
+  for (const wp of weeklyPlayers) {
+    if (!wp || (!wp.duprDoubles && !wp.duprSingles)) continue;
+    const nameKey = `name_${wp.gender || "nam"}_${normalizeVietnamese(wp.name)}`;
+    const existing = merged.get(nameKey);
+    if (existing) {
+      merged.set(nameKey, {
+        ...existing,
+        duprDoubles: wp.duprDoubles > 0 ? wp.duprDoubles : existing.duprDoubles,
+        duprSingles: wp.duprSingles > 0 ? wp.duprSingles : existing.duprSingles,
+        club: existing.club || wp.club,
+        province: existing.province || wp.province,
+      });
+    } else {
+      merged.set(nameKey, { ...wp, isDuprPlayer: true, isPvnaPlayer: false });
+    }
+  }
+
   const norm = normalizeVietnamese(query);
-  const filtered = OFFICIAL_DUPR_PLAYERS.filter((p) => {
+  const filtered = Array.from(merged.values()).filter((p) => {
     if (!p.isDuprPlayer) return false;
     if (norm) {
       return matchesQuery(p, norm);
@@ -1564,40 +1595,46 @@ export async function searchLivePvnaPlayers(
   }
 }
 
-export interface LiveDuprSearchResult {
+export interface WeeklyDuprSnapshot {
   players: RatedPlayer[];
-  ok: boolean;
-  requiresAuth: boolean;
+  updatedAt: number | null;
+  nextUpdateAt: number | null;
+  source: string;
 }
 
+let clientWeeklyDuprCache: WeeklyDuprSnapshot | null = null;
+
 /**
- * Tra cứu trực tiếp từ API DUPR qua proxy server (khi đã cấu hình Partner API Key)
+ * Tải bản dữ liệu DUPR cập nhật tự động theo tuần từ máy chủ (không gọi thời gian thực, không cần secret)
  */
-export async function searchLiveDuprPlayers(queryText: string): Promise<LiveDuprSearchResult> {
-  const q = queryText.trim();
-  if (!q) {
-    return { players: [], ok: true, requiresAuth: false };
+export async function fetchWeeklyDuprSnapshot(): Promise<WeeklyDuprSnapshot> {
+  if (
+    clientWeeklyDuprCache &&
+    clientWeeklyDuprCache.nextUpdateAt &&
+    Date.now() < clientWeeklyDuprCache.nextUpdateAt
+  ) {
+    return clientWeeklyDuprCache;
   }
 
   try {
-    const res = await fetch("/api/dupr-proxy/search", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query: q }),
-    });
+    const res = await fetch("/api/dupr/weekly");
     const contentType = res.headers.get("content-type") || "";
     if (!res.ok || !contentType.includes("application/json")) {
-      return { players: [], ok: false, requiresAuth: true };
+      return { players: [], updatedAt: null, nextUpdateAt: null, source: "local" };
     }
+
     const data = await res.json();
-    return {
+    const snapshot: WeeklyDuprSnapshot = {
       players: Array.isArray(data?.players) ? data.players : [],
-      ok: Boolean(data?.success),
-      requiresAuth: Boolean(data?.requiresAuth),
+      updatedAt: typeof data?.updatedAt === "number" ? data.updatedAt : null,
+      nextUpdateAt: typeof data?.nextUpdateAt === "number" ? data.nextUpdateAt : null,
+      source: typeof data?.source === "string" ? data.source : "local",
     };
+    clientWeeklyDuprCache = snapshot;
+    return snapshot;
   } catch (e) {
-    console.debug("Lỗi tra cứu DUPR trực tiếp:", e);
-    return { players: [], ok: false, requiresAuth: true };
+    console.debug("Không tải được bản DUPR tuần từ máy chủ, dùng dữ liệu nội bộ:", e);
+    return { players: [], updatedAt: null, nextUpdateAt: null, source: "local" };
   }
 }
 
