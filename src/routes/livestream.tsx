@@ -17,6 +17,7 @@ import {
   Mic,
   MicOff,
   Minus,
+  Pencil,
   Plus,
   PlusCircle,
   Radio,
@@ -26,6 +27,7 @@ import {
   Settings,
   ShieldAlert,
   Square,
+  Trash2,
   Tv,
   Video,
   X,
@@ -41,6 +43,7 @@ import {
   getLiveTournamentIdFromUrl,
   getMatchEntryA,
   getMatchEntryB,
+  uid,
   useTournament,
   type CourtOverlayConfig,
   type Match,
@@ -66,7 +69,8 @@ export const Route = createFileRoute("/livestream")({
   component: LivestreamPage,
 });
 
-const CONFIG_STORAGE_KEY = "naycourt_livestream_config_v1";
+const PRIVATE_LINKS_STORAGE_KEY = "naycourt_livestream_links_private_v1";
+const ACTIVE_LINK_STORAGE_KEY = "naycourt_active_livestream_link_id";
 
 type PlatformPreset = "facebook" | "youtube" | "custom";
 type VideoAspect = "16:9" | "9:16";
@@ -102,10 +106,13 @@ interface HudThemeColors {
   hudScoreMatchRow: boolean;
 }
 
-interface LocalLivestreamConfig extends HudThemeColors {
+interface LocalPrivateLinkConfig {
   platform: PlatformPreset;
   serverUrl: string;
   streamKey: string;
+}
+
+interface LocalLivestreamConfig extends HudThemeColors, LocalPrivateLinkConfig {
   aspect: VideoAspect;
   quality: VideoQuality;
   showHud: boolean;
@@ -117,6 +124,7 @@ interface LocalLivestreamConfig extends HudThemeColors {
   selectedEventId: string;
   selectedRoundKey: string;
   selectedMatchId: string;
+  /** Gán theo sân cụ thể ("" = Không gán sân, chọn thủ công Nội dung -> Vòng -> Trận) */
   selectedCourt: string;
 }
 
@@ -205,7 +213,7 @@ const DEFAULT_CONFIG: LocalLivestreamConfig = {
   hudY: 0,
   hudScale: 1,
   overlayBg: "transparent",
-  selectedEventId: "",
+  selectedEventId: "all",
   selectedRoundKey: "all",
   selectedMatchId: "",
   selectedCourt: "",
@@ -262,8 +270,8 @@ function measureCompactHudWidth(teamAName: string, teamBName: string, isPortrait
     maxNameW = Math.max(...names.map((n) => n.length * 10.2));
   }
 
-  // 14px lề trái + 32px chừa tối đa 2 chấm giao bóng + 12px lề phải trước cột điểm
-  const idealTeamW = Math.ceil(maxNameW + 58);
+  // 14px lề trái + 10px khoảng hở + 10px cột chấm giao bóng dọc + 12px lề phải trước cột điểm
+  const idealTeamW = Math.ceil(maxNameW + 46);
   const teamColW = Math.min(maxTeamW, Math.max(minTeamW, idealTeamW));
   return brandColW + teamColW + scoreColW;
 }
@@ -369,25 +377,87 @@ const PLATFORM_URLS: Record<Exclude<PlatformPreset, "custom">, string> = {
   youtube: "rtmp://a.rtmp.youtube.com/live2/",
 };
 
-function loadSavedConfig(): LocalLivestreamConfig {
-  if (typeof window === "undefined") return DEFAULT_CONFIG;
+function loadPrivateLinkConfig(linkId: string): LocalPrivateLinkConfig {
+  const fallback: LocalPrivateLinkConfig = {
+    platform: "facebook",
+    serverUrl: PLATFORM_URLS.facebook,
+    streamKey: "",
+  };
+  if (typeof window === "undefined" || !linkId) return fallback;
   try {
-    const raw = localStorage.getItem(CONFIG_STORAGE_KEY);
-    if (!raw) return DEFAULT_CONFIG;
-    const parsed = JSON.parse(raw);
-    const merged: LocalLivestreamConfig = {
-      ...DEFAULT_CONFIG,
-      ...(parsed && typeof parsed === "object" ? parsed : {}),
+    const raw = localStorage.getItem(PRIVATE_LINKS_STORAGE_KEY);
+    if (!raw) return fallback;
+    const map = JSON.parse(raw) as Record<string, Partial<LocalPrivateLinkConfig>>;
+    const entry = map?.[linkId];
+    if (!entry || typeof entry !== "object") return fallback;
+    const platform: PlatformPreset =
+      entry.platform === "youtube" || entry.platform === "custom" ? entry.platform : "facebook";
+    return {
+      platform,
+      serverUrl:
+        typeof entry.serverUrl === "string" && entry.serverUrl
+          ? entry.serverUrl
+          : platform === "custom"
+            ? ""
+            : PLATFORM_URLS[platform],
+      streamKey: typeof entry.streamKey === "string" ? entry.streamKey : "",
     };
-    merged.hudScale = Math.min(
-      1.75,
-      Math.max(0.55, Number.isFinite(Number(merged.hudScale)) ? Number(merged.hudScale) : 1),
-    );
-    merged.hudScoreMatchRow = Boolean(merged.hudScoreMatchRow);
-    return merged;
   } catch {
-    return DEFAULT_CONFIG;
+    return fallback;
   }
+}
+
+function savePrivateLinkConfig(linkId: string, priv: LocalPrivateLinkConfig) {
+  if (typeof window === "undefined" || !linkId) return;
+  try {
+    const raw = localStorage.getItem(PRIVATE_LINKS_STORAGE_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, LocalPrivateLinkConfig>) : {};
+    map[linkId] = {
+      platform: priv.platform,
+      serverUrl: priv.serverUrl,
+      streamKey: priv.streamKey,
+    };
+    localStorage.setItem(PRIVATE_LINKS_STORAGE_KEY, JSON.stringify(map));
+  } catch {}
+}
+
+function removePrivateLinkConfig(linkId: string) {
+  if (typeof window === "undefined" || !linkId) return;
+  try {
+    const raw = localStorage.getItem(PRIVATE_LINKS_STORAGE_KEY);
+    if (!raw) return;
+    const map = JSON.parse(raw) as Record<string, LocalPrivateLinkConfig>;
+    if (linkId in map) {
+      delete map[linkId];
+      localStorage.setItem(PRIVATE_LINKS_STORAGE_KEY, JSON.stringify(map));
+    }
+  } catch {}
+}
+
+function resolveMatchForCourt(matches: Match[], courtName: string): Match | undefined {
+  if (!courtName) return undefined;
+  const onCourt = matches.filter((m) => m.court === courtName);
+  if (onCourt.length === 0) return undefined;
+
+  const liveMatches = onCourt.filter((m) => m.status === "live");
+  if (liveMatches.length > 0) {
+    return [...liveMatches].sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0))[0];
+  }
+
+  const pendingMatches = onCourt.filter((m) => m.status === "pending");
+  if (pendingMatches.length > 0) {
+    return [...pendingMatches].sort((a, b) => {
+      const slotDiff = (a.timeSlot ?? 9999) - (b.timeSlot ?? 9999);
+      if (slotDiff !== 0) return slotDiff;
+      return (a.round ?? 0) - (b.round ?? 0);
+    })[0];
+  }
+
+  const doneMatches = onCourt.filter((m) => m.status === "done");
+  if (doneMatches.length > 0) {
+    return doneMatches[doneMatches.length - 1];
+  }
+  return onCourt[0];
 }
 
 function getProfileDimensions(aspect: VideoAspect, quality: VideoQuality) {
@@ -525,11 +595,15 @@ function LivestreamPage() {
   }, [routerSearchStr]);
 
   const isOverlayMode = urlParams.get("overlay") === "1";
+  const isDynamicOverlayUrl = urlParams.get("mode") === "dynamic";
+  const overlayLinkParam = urlParams.get("link") || "";
   const overlayCourtParam = urlParams.get("court") || "";
   const overlayMatchParam = urlParams.get("match") || "";
   const overlayBgParam = urlParams.get("bg") === "green" ? "green" : "transparent";
-  const overlayChannelKey = overlayCourtParam || "__default__";
-  const syncedCourtOverlay = state.courtOverlays?.[overlayChannelKey];
+  const overlayChannelKey = overlayLinkParam || overlayCourtParam || "__default__";
+  const syncedCourtOverlay = isDynamicOverlayUrl
+    ? undefined
+    : state.courtOverlays?.[overlayChannelKey];
 
   const rawPosParam = syncedCourtOverlay?.hudPosition || urlParams.get("pos") || "top-left";
   const overlayPosParam: HudPosition =
@@ -562,7 +636,9 @@ function LivestreamPage() {
         : Number(urlParams.get("sc"));
     return Number.isFinite(n) ? Math.min(1.75, Math.max(0.55, n)) : 1;
   })();
-  const overlayShowHud = syncedCourtOverlay?.showHud !== false;
+  const overlayShowHud = isDynamicOverlayUrl
+    ? urlParams.get("hud") !== "0"
+    : syncedCourtOverlay?.showHud !== false;
 
   const overlayTheme = useMemo<HudThemeColors>(() => {
     const rawOp =
@@ -617,8 +693,46 @@ function LivestreamPage() {
     };
   }, [urlParams, syncedCourtOverlay]);
 
-  const [config, setConfig] = useState<LocalLivestreamConfig>(loadSavedConfig);
+  const [config, setConfig] = useState<LocalLivestreamConfig>(DEFAULT_CONFIG);
   const [showKey, setShowKey] = useState(false);
+
+  const createdLinks = useMemo(() => {
+    const map = state.courtOverlays || {};
+    return Object.entries(map)
+      .filter(([, cfg]) => Boolean(cfg && cfg.name && cfg.createdAt && !cfg.deleted))
+      .map(([key, cfg]) => ({
+        ...cfg,
+        id: cfg.id || key,
+      }))
+      .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
+  }, [state.courtOverlays]);
+
+  const [selectedLinkId, setSelectedLinkId] = useState<string>(() => {
+    if (typeof window === "undefined") return "";
+    try {
+      return localStorage.getItem(ACTIVE_LINK_STORAGE_KEY) || "";
+    } catch {
+      return "";
+    }
+  });
+
+  const activeLink = useMemo(() => {
+    if (createdLinks.length === 0) return null;
+    return createdLinks.find((l) => l.id === selectedLinkId) ?? createdLinks[0];
+  }, [createdLinks, selectedLinkId]);
+
+  useEffect(() => {
+    if (isOverlayMode || !activeLink) return;
+    try {
+      localStorage.setItem(ACTIVE_LINK_STORAGE_KEY, activeLink.id);
+    } catch {}
+  }, [activeLink, isOverlayMode]);
+
+  const [createLinkModalOpen, setCreateLinkModalOpen] = useState(false);
+  const [newLinkName, setNewLinkName] = useState("");
+  const [newLinkCourt, setNewLinkCourt] = useState("");
+  const [renameLinkTarget, setRenameLinkTarget] = useState<{ id: string; name: string } | null>(null);
+  const [deleteLinkTarget, setDeleteLinkTarget] = useState<{ id: string; name: string } | null>(null);
 
   // Nạp & lắng nghe cập nhật thời gian thực từ Firestore khi mở Link Overlay (?live=...)
   useEffect(() => {
@@ -628,30 +742,38 @@ function LivestreamPage() {
 
     let unsub: (() => void) | undefined;
     let mounted = true;
+    let hasSnapshot = false;
+    let latestUpdatedMs = 0;
+
+    const applySnapshot = (
+      data: { stateJson?: string; updatedAt?: string } | null | undefined,
+      fromSubscription: boolean,
+    ) => {
+      if (!mounted || !data?.stateJson) return;
+      if (!fromSubscription && hasSnapshot) return;
+      const docMs = data.updatedAt ? Date.parse(data.updatedAt) || 0 : 0;
+      if (docMs > 0 && docMs < latestUpdatedMs) return;
+      if (fromSubscription) hasSnapshot = true;
+      if (docMs > latestUpdatedMs) latestUpdatedMs = docMs;
+      try {
+        const parsed = JSON.parse(data.stateJson) as TournamentState;
+        loadTournament(parsed, liveId);
+      } catch (e) {
+        console.error(
+          fromSubscription ? "Lỗi đồng bộ Overlay trực tiếp:" : "Lỗi nạp dữ liệu Overlay trực tiếp:",
+          e,
+        );
+      }
+    };
+
     void import("@/lib/firebase").then(({ fetchPublicTournament, subscribeToPublicTournament }) => {
       void fetchPublicTournament(liveId)
-        .then((data) => {
-          if (!mounted || !data?.stateJson) return;
-          try {
-            const parsed = JSON.parse(data.stateJson) as TournamentState;
-            loadTournament(parsed, liveId);
-          } catch (e) {
-            console.error("Lỗi nạp dữ liệu Overlay trực tiếp:", e);
-          }
-        })
+        .then((data) => applySnapshot(data, false))
         .catch((e) => {
           console.error("Lỗi fetchPublicTournament cho Overlay:", e);
         });
 
-      unsub = subscribeToPublicTournament(liveId, (data) => {
-        if (!mounted || !data?.stateJson) return;
-        try {
-          const parsed = JSON.parse(data.stateJson) as TournamentState;
-          loadTournament(parsed, liveId);
-        } catch (e) {
-          console.error("Lỗi đồng bộ Overlay trực tiếp:", e);
-        }
-      });
+      unsub = subscribeToPublicTournament(liveId, (data) => applySnapshot(data, true));
     });
 
     return () => {
@@ -739,13 +861,15 @@ function LivestreamPage() {
     };
   }, [matchDropdownOpen]);
 
-  // Keep config persisted locally only (never synced to public Firestore)
+  // Lưu phần cấu hình riêng tư (Platform, Server URL, Stream Key) theo từng tab link vào localStorage (không đẩy lên Firestore công khai)
   useEffect(() => {
-    if (isOverlayMode) return;
-    try {
-      localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(config));
-    } catch {}
-  }, [config, isOverlayMode]);
+    if (isOverlayMode || !activeLink?.id) return;
+    savePrivateLinkConfig(activeLink.id, {
+      platform: config.platform,
+      serverUrl: config.serverUrl,
+      streamKey: config.streamKey,
+    });
+  }, [config.platform, config.serverUrl, config.streamKey, activeLink?.id, isOverlayMode]);
 
   const effectiveEventId = useMemo(() => {
     const events = state.events || [];
@@ -810,6 +934,12 @@ function LivestreamPage() {
   const activeMatch = useMemo<Match | undefined>(() => {
     const matches = state.matches || [];
     if (isOverlayMode) {
+      if (syncedCourtOverlay?.deleted) {
+        return undefined;
+      }
+      if (syncedCourtOverlay?.assignedCourt) {
+        return resolveMatchForCourt(matches, syncedCourtOverlay.assignedCourt);
+      }
       if (syncedCourtOverlay?.matchId) {
         const syncedMatch = matches.find((m) => m.id === syncedCourtOverlay.matchId);
         if (syncedMatch) return syncedMatch;
@@ -818,14 +948,13 @@ function LivestreamPage() {
         return matches.find((m) => m.id === overlayMatchParam);
       }
       if (overlayCourtParam) {
-        const onCourt = matches.filter((m) => m.court === overlayCourtParam);
-        return (
-          onCourt.find((m) => m.status === "live") ??
-          onCourt.find((m) => m.status === "pending") ??
-          onCourt[0]
-        );
+        return resolveMatchForCourt(matches, overlayCourtParam);
       }
       return matches.find((m) => m.status === "live") ?? matches[0];
+    }
+
+    if (config.selectedCourt) {
+      return resolveMatchForCourt(matches, config.selectedCourt);
     }
 
     if (config.selectedMatchId) {
@@ -836,9 +965,12 @@ function LivestreamPage() {
   }, [
     state.matches,
     isOverlayMode,
+    syncedCourtOverlay?.deleted,
+    syncedCourtOverlay?.assignedCourt,
     syncedCourtOverlay?.matchId,
     overlayMatchParam,
     overlayCourtParam,
+    config.selectedCourt,
     config.selectedMatchId,
     matchesList,
   ]);
@@ -958,9 +1090,26 @@ function LivestreamPage() {
   const [confirmStopOpen, setConfirmStopOpen] = useState(false);
   const [copiedOverlay, setCopiedOverlay] = useState(false);
 
-  const buildStudioCourtOverlayPayload = useCallback(
-    (cfg: LocalLivestreamConfig, matchIdOverride?: string): CourtOverlayConfig => ({
-      matchId: matchIdOverride ?? (activeMatch?.id || cfg.selectedMatchId || ""),
+  const tournamentStateRef = useRef(state);
+  tournamentStateRef.current = state;
+  const activeLinkIdRef = useRef<string>("");
+  activeLinkIdRef.current = activeLink?.id || "";
+  const hydratedLinkIdRef = useRef<string>("");
+  const lastPushedOverlaySigRef = useRef<string>("");
+  const lastMonotonicTsRef = useRef<number>(0);
+
+  const buildStudioLinkPayload = useCallback(
+    (cfg: LocalLivestreamConfig, linkMeta: CourtOverlayConfig): CourtOverlayConfig => ({
+      id: linkMeta.id,
+      name: linkMeta.name,
+      createdAt: linkMeta.createdAt,
+      assignedCourt: cfg.selectedCourt || "",
+      selectedEventId: cfg.selectedEventId || "all",
+      selectedRoundKey: cfg.selectedRoundKey || "all",
+      matchId: cfg.selectedCourt ? "" : (activeMatch?.id || cfg.selectedMatchId || ""),
+      aspect: cfg.aspect,
+      quality: cfg.quality,
+      overlayBg: cfg.overlayBg,
       showHud: cfg.showHud,
       hudPosition: cfg.hudPosition,
       hudX: Number((cfg.hudX ?? 0).toFixed(4)),
@@ -981,130 +1130,344 @@ function LivestreamPage() {
     [activeMatch?.id],
   );
 
-  const syncCourtOverlayToTournament = useCallback(
-    (cfg: LocalLivestreamConfig, matchIdOverride?: string) => {
-      if (isOverlayMode || isReadOnly) return;
-      const hasTournamentData =
-        Boolean(activeTournamentId || state.id) ||
-        (state.matches?.length ?? 0) > 0 ||
-        (state.events?.length ?? 0) > 0 ||
-        Boolean(state.name?.trim());
-      if (!hasTournamentData) return;
+  const hydrateConfigFromLink = useCallback((linkCfg: CourtOverlayConfig) => {
+    const linkId = linkCfg.id || "";
+    if (!linkId) return;
+    const priv = loadPrivateLinkConfig(linkId);
+    const nextPosRaw = linkCfg.hudPosition;
+    const nextPos: HudPosition =
+      nextPosRaw === "top-left" ||
+      nextPosRaw === "top-center" ||
+      nextPosRaw === "top-right" ||
+      nextPosRaw === "bottom-left" ||
+      nextPosRaw === "bottom-center" ||
+      nextPosRaw === "bottom-right" ||
+      nextPosRaw === "custom"
+        ? nextPosRaw
+        : "top-left";
 
-      const channelKey = cfg.selectedCourt || "__default__";
-      const nextPayload = buildStudioCourtOverlayPayload(cfg, matchIdOverride);
-      const existing = state.courtOverlays?.[channelKey];
+    const hydrated: LocalLivestreamConfig = {
+      platform: priv.platform,
+      serverUrl: priv.serverUrl,
+      streamKey: priv.streamKey,
+      aspect: linkCfg.aspect === "9:16" ? "9:16" : "16:9",
+      quality:
+        linkCfg.quality === "480p" || linkCfg.quality === "1080p" ? linkCfg.quality : "720p",
+      overlayBg: linkCfg.overlayBg === "green" ? "green" : "transparent",
+      selectedCourt: linkCfg.assignedCourt || "",
+      selectedEventId: linkCfg.selectedEventId || "all",
+      selectedRoundKey: linkCfg.selectedRoundKey || "all",
+      selectedMatchId: linkCfg.matchId || "",
+      showHud: typeof linkCfg.showHud === "boolean" ? linkCfg.showHud : true,
+      hudPosition: nextPos,
+      hudX: typeof linkCfg.hudX === "number" ? linkCfg.hudX : 0,
+      hudY: typeof linkCfg.hudY === "number" ? linkCfg.hudY : 0,
+      hudScale:
+        typeof linkCfg.hudScale === "number"
+          ? Math.min(1.75, Math.max(0.55, linkCfg.hudScale))
+          : 1,
+      hudHeaderBg: linkCfg.hudHeaderBg || DEFAULT_HUD_THEME.hudHeaderBg,
+      hudHeaderText: linkCfg.hudHeaderText || DEFAULT_HUD_THEME.hudHeaderText,
+      hudBg: linkCfg.hudBg || DEFAULT_HUD_THEME.hudBg,
+      hudRowAltBg: linkCfg.hudRowAltBg || DEFAULT_HUD_THEME.hudRowAltBg,
+      hudTextColor: linkCfg.hudTextColor || DEFAULT_HUD_THEME.hudTextColor,
+      hudBorderColor: linkCfg.hudBorderColor || DEFAULT_HUD_THEME.hudBorderColor,
+      hudScoreBg: linkCfg.hudScoreBg || DEFAULT_HUD_THEME.hudScoreBg,
+      hudScoreText: linkCfg.hudScoreText || DEFAULT_HUD_THEME.hudScoreText,
+      hudAccentColor: linkCfg.hudAccentColor || DEFAULT_HUD_THEME.hudAccentColor,
+      hudOpacity:
+        typeof linkCfg.hudOpacity === "number" ? linkCfg.hudOpacity : DEFAULT_HUD_THEME.hudOpacity,
+      hudScoreMatchRow:
+        typeof linkCfg.hudScoreMatchRow === "boolean"
+          ? linkCfg.hudScoreMatchRow
+          : DEFAULT_HUD_THEME.hudScoreMatchRow,
+    };
+
+    const { updatedAt: _omit, deleted: _omitDel, ...rest } = linkCfg;
+    const normalizedPayload: CourtOverlayConfig = {
+      id: linkId,
+      name: linkCfg.name,
+      createdAt: linkCfg.createdAt,
+      assignedCourt: hydrated.selectedCourt,
+      selectedEventId: hydrated.selectedEventId,
+      selectedRoundKey: hydrated.selectedRoundKey,
+      matchId: hydrated.selectedCourt ? "" : hydrated.selectedMatchId,
+      aspect: hydrated.aspect,
+      quality: hydrated.quality,
+      overlayBg: hydrated.overlayBg,
+      showHud: hydrated.showHud,
+      hudPosition: hydrated.hudPosition,
+      hudX: Number((hydrated.hudX ?? 0).toFixed(4)),
+      hudY: Number((hydrated.hudY ?? 0).toFixed(4)),
+      hudScale: Number((hydrated.hudScale ?? 1).toFixed(2)),
+      hudHeaderBg: hydrated.hudHeaderBg,
+      hudHeaderText: hydrated.hudHeaderText,
+      hudBg: hydrated.hudBg,
+      hudRowAltBg: hydrated.hudRowAltBg,
+      hudTextColor: hydrated.hudTextColor,
+      hudBorderColor: hydrated.hudBorderColor,
+      hudScoreBg: hydrated.hudScoreBg,
+      hudScoreText: hydrated.hudScoreText,
+      hudAccentColor: hydrated.hudAccentColor,
+      hudOpacity: hydrated.hudOpacity,
+      hudScoreMatchRow: hydrated.hudScoreMatchRow,
+    };
+    void rest;
+
+    lastMonotonicTsRef.current = Math.max(
+      lastMonotonicTsRef.current,
+      typeof linkCfg.updatedAt === "number" ? linkCfg.updatedAt : 0,
+    );
+    lastPushedOverlaySigRef.current = `${linkId}::${JSON.stringify(normalizedPayload)}`;
+    hydratedLinkIdRef.current = linkId;
+    configRef.current = hydrated;
+    setConfig(hydrated);
+  }, []);
+
+  // Nạp cấu hình khi vừa vào trang hoặc đổi sang tab link khác
+  useEffect(() => {
+    if (isOverlayMode || !activeLink?.id) return;
+    if (hydratedLinkIdRef.current !== activeLink.id) {
+      hydrateConfigFromLink(activeLink);
+    }
+  }, [activeLink, isOverlayMode, hydrateConfigFromLink]);
+
+  const syncActiveLinkToTournament = useCallback(
+    (cfg: LocalLivestreamConfig, targetLinkId?: string) => {
+      if (isOverlayMode || isReadOnly) return;
+      const linkId = targetLinkId || activeLinkIdRef.current;
+      if (!linkId) return;
+
+      const st = tournamentStateRef.current;
+      const existing = st.courtOverlays?.[linkId];
+      if (!existing || existing.deleted || !existing.name) return;
+
+      const nextPayload = buildStudioLinkPayload(cfg, existing);
+      const nextPayloadJson = JSON.stringify(nextPayload);
+      const nextSig = `${linkId}::${nextPayloadJson}`;
+      if (lastPushedOverlaySigRef.current === nextSig) return;
+
       const stripTs = (obj?: CourtOverlayConfig) => {
         if (!obj) return null;
-        const { updatedAt: _omit, ...rest } = obj;
+        const { updatedAt: _omit, deleted: _omitDel, ...rest } = obj;
         return rest;
       };
-      if (JSON.stringify(stripTs(existing)) === JSON.stringify(nextPayload)) {
+      if (JSON.stringify(stripTs(existing)) === nextPayloadJson) {
+        lastPushedOverlaySigRef.current = nextSig;
         return;
       }
 
+      const existingTs = typeof existing.updatedAt === "number" ? existing.updatedAt : 0;
+      const monotonicTs = Math.max(Date.now(), existingTs + 1, lastMonotonicTsRef.current + 1);
+      lastMonotonicTsRef.current = monotonicTs;
+      lastPushedOverlaySigRef.current = nextSig;
+
       update({
         courtOverlays: {
-          ...(state.courtOverlays || {}),
-          [channelKey]: {
+          ...(st.courtOverlays || {}),
+          [linkId]: {
             ...nextPayload,
-            updatedAt: Date.now(),
+            updatedAt: monotonicTs,
           },
         },
       });
     },
-    [
-      isOverlayMode,
-      isReadOnly,
-      activeTournamentId,
-      state.id,
-      state.matches,
-      state.events,
-      state.name,
-      state.courtOverlays,
-      buildStudioCourtOverlayPayload,
-      update,
-    ],
+    [isOverlayMode, isReadOnly, buildStudioLinkPayload, update],
   );
 
-  // Tự động đồng bộ trận đấu & toàn bộ cài đặt Overlay lên Firestore cho Link cố định của sân đang chọn
+  const activeLinkSyncSig = useMemo(() => {
+    if (isOverlayMode || isReadOnly || !activeLink?.id || hydratedLinkIdRef.current !== activeLink.id) {
+      return "";
+    }
+    return `${activeLink.id}::${JSON.stringify(buildStudioLinkPayload(config, activeLink))}`;
+  }, [isOverlayMode, isReadOnly, activeLink, config, buildStudioLinkPayload]);
+
+  // Chỉ đồng bộ lên Firestore khi người dùng chỉnh trong tab đang mở
   useEffect(() => {
-    if (isOverlayMode || isReadOnly) return;
+    if (!activeLinkSyncSig || !activeLink?.id) return;
+    const targetId = activeLink.id;
     const timer = setTimeout(() => {
-      syncCourtOverlayToTournament(config);
-    }, 220);
+      if (hydratedLinkIdRef.current === targetId) {
+        syncActiveLinkToTournament(configRef.current, targetId);
+      }
+    }, 180);
     return () => clearTimeout(timer);
-  }, [
-    isOverlayMode,
-    isReadOnly,
-    config,
-    activeMatch?.id,
-    syncCourtOverlayToTournament,
-  ]);
+  }, [activeLinkSyncSig, activeLink?.id, syncActiveLinkToTournament]);
 
-  const handleSelectOverlayCourt = (nextCourt: string) => {
-    const channelKey = nextCourt || "__default__";
-    const saved = state.courtOverlays?.[channelKey];
-    const courtMatches = nextCourt
-      ? (state.matches || []).filter((m) => m.court === nextCourt)
-      : [];
-    const fallbackCourtMatch =
-      courtMatches.find((m) => m.status === "live") ??
-      courtMatches.find((m) => m.status === "pending") ??
-      courtMatches[0];
-    const targetMatchId =
-      saved?.matchId && (state.matches || []).some((m) => m.id === saved.matchId)
-        ? saved.matchId
-        : fallbackCourtMatch?.id || config.selectedMatchId;
+  // Nếu thiết bị Studio khác cập nhật mới hơn cho đúng tab đang mở, nhận một chiều (không ghi đè ngược)
+  useEffect(() => {
+    if (isOverlayMode || isReadOnly || !activeLink?.id) return;
+    if (hydratedLinkIdRef.current !== activeLink.id) return;
+    const remoteTs = typeof activeLink.updatedAt === "number" ? activeLink.updatedAt : 0;
+    if (remoteTs <= lastMonotonicTsRef.current) return;
+    hydrateConfigFromLink(activeLink);
+  }, [activeLink, isOverlayMode, isReadOnly, hydrateConfigFromLink]);
 
-    setConfig((c) => {
-      const nextPosRaw = saved?.hudPosition;
-      const nextPos: HudPosition =
-        nextPosRaw === "top-left" ||
-        nextPosRaw === "top-center" ||
-        nextPosRaw === "top-right" ||
-        nextPosRaw === "bottom-left" ||
-        nextPosRaw === "bottom-center" ||
-        nextPosRaw === "bottom-right" ||
-        nextPosRaw === "custom"
-          ? nextPosRaw
-          : c.hudPosition;
+  const handleSelectLinkTab = (linkId: string) => {
+    if (!linkId || linkId === activeLink?.id) return;
+    if (streamStatus === "live" || streamStatus === "connecting") {
+      toast.warning("Hãy dừng phát livestream hiện tại trước khi chuyển sang tab link khác.");
+      return;
+    }
+    if (activeLink?.id && hydratedLinkIdRef.current === activeLink.id) {
+      syncActiveLinkToTournament(configRef.current, activeLink.id);
+    }
+    const target = createdLinks.find((l) => l.id === linkId);
+    setSelectedLinkId(linkId);
+    if (target) {
+      hydrateConfigFromLink(target);
+    }
+  };
 
-      return {
-        ...c,
-        selectedCourt: nextCourt,
-        ...(targetMatchId
-          ? {
-              selectedEventId: "all",
-              selectedRoundKey: "all",
-              selectedMatchId: targetMatchId,
-            }
-          : {}),
-        ...(saved
-          ? {
-              showHud: typeof saved.showHud === "boolean" ? saved.showHud : c.showHud,
-              hudPosition: nextPos,
-              hudX: typeof saved.hudX === "number" ? saved.hudX : c.hudX,
-              hudY: typeof saved.hudY === "number" ? saved.hudY : c.hudY,
-              hudScale: typeof saved.hudScale === "number" ? saved.hudScale : c.hudScale,
-              hudHeaderBg: saved.hudHeaderBg || c.hudHeaderBg,
-              hudHeaderText: saved.hudHeaderText || c.hudHeaderText,
-              hudBg: saved.hudBg || c.hudBg,
-              hudRowAltBg: saved.hudRowAltBg || c.hudRowAltBg,
-              hudTextColor: saved.hudTextColor || c.hudTextColor,
-              hudBorderColor: saved.hudBorderColor || c.hudBorderColor,
-              hudScoreBg: saved.hudScoreBg || c.hudScoreBg,
-              hudScoreText: saved.hudScoreText || c.hudScoreText,
-              hudAccentColor: saved.hudAccentColor || c.hudAccentColor,
-              hudOpacity: typeof saved.hudOpacity === "number" ? saved.hudOpacity : c.hudOpacity,
-              hudScoreMatchRow:
-                typeof saved.hudScoreMatchRow === "boolean"
-                  ? saved.hudScoreMatchRow
-                  : c.hudScoreMatchRow,
-            }
-          : {}),
-      };
+  const handleCreateLinkSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = newLinkName.trim();
+    if (!cleanName) {
+      toast.error("Vui lòng đặt tên cho Link Livestream.");
+      return;
+    }
+    if (streamStatus === "live" || streamStatus === "connecting") {
+      toast.warning("Hãy dừng phát livestream hiện tại trước khi tạo tab link mới.");
+      return;
+    }
+
+    if (activeLink?.id && hydratedLinkIdRef.current === activeLink.id) {
+      syncActiveLinkToTournament(configRef.current, activeLink.id);
+    }
+
+    const linkId = `lnk_${uid()}`;
+    const existingMaxTs = Object.values(state.courtOverlays || {}).reduce(
+      (max, item) => Math.max(max, typeof item?.updatedAt === "number" ? item.updatedAt : 0),
+      0,
+    );
+    const nowTs = Math.max(Date.now(), existingMaxTs + 1, lastMonotonicTsRef.current + 1);
+    lastMonotonicTsRef.current = nowTs;
+
+    const firstDefaultMatch = newLinkCourt
+      ? resolveMatchForCourt(state.matches || [], newLinkCourt)
+      : (state.matches || []).find((m) => m.status === "live") ?? (state.matches || [])[0];
+
+    const newLinkObj: CourtOverlayConfig = {
+      id: linkId,
+      name: cleanName,
+      createdAt: nowTs,
+      updatedAt: nowTs,
+      assignedCourt: newLinkCourt || "",
+      selectedEventId: "all",
+      selectedRoundKey: "all",
+      matchId: newLinkCourt ? "" : firstDefaultMatch?.id || "",
+      aspect: "16:9",
+      quality: "720p",
+      overlayBg: "transparent",
+      showHud: true,
+      hudPosition: "top-left",
+      hudX: 0,
+      hudY: 0,
+      hudScale: 1,
+      ...DEFAULT_HUD_THEME,
+    };
+
+    const { updatedAt: _omit, ...withoutTs } = newLinkObj;
+    lastPushedOverlaySigRef.current = `${linkId}::${JSON.stringify(withoutTs)}`;
+    hydratedLinkIdRef.current = linkId;
+
+    update({
+      courtOverlays: {
+        ...(state.courtOverlays || {}),
+        [linkId]: newLinkObj,
+      },
     });
+
+    setSelectedLinkId(linkId);
+    hydrateConfigFromLink(newLinkObj);
+    setCreateLinkModalOpen(false);
+    setNewLinkName("");
+    setNewLinkCourt("");
+    toast.success(`Đã tạo link "${cleanName}"`);
+  };
+
+  const handleConfirmRenameLink = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renameLinkTarget) return;
+    const cleanName = renameLinkTarget.name.trim();
+    if (!cleanName) {
+      toast.error("Tên link không được để trống.");
+      return;
+    }
+    const existing = state.courtOverlays?.[renameLinkTarget.id];
+    if (!existing) {
+      setRenameLinkTarget(null);
+      return;
+    }
+    const existingTs = typeof existing.updatedAt === "number" ? existing.updatedAt : 0;
+    const nextTs = Math.max(Date.now(), existingTs + 1, lastMonotonicTsRef.current + 1);
+    lastMonotonicTsRef.current = nextTs;
+
+    const updatedObj: CourtOverlayConfig = {
+      ...existing,
+      name: cleanName,
+      updatedAt: nextTs,
+    };
+    if (hydratedLinkIdRef.current === renameLinkTarget.id) {
+      const { updatedAt: _omit, deleted: _omitDel, ...withoutTs } = updatedObj;
+      lastPushedOverlaySigRef.current = `${renameLinkTarget.id}::${JSON.stringify(withoutTs)}`;
+    }
+    update({
+      courtOverlays: {
+        ...(state.courtOverlays || {}),
+        [renameLinkTarget.id]: updatedObj,
+      },
+    });
+    setRenameLinkTarget(null);
+    toast.success(`Đã đổi tên thành "${cleanName}"`);
+  };
+
+  const handleConfirmDeleteLink = () => {
+    if (!deleteLinkTarget) return;
+    if (
+      (streamStatus === "live" || streamStatus === "connecting") &&
+      activeLink?.id === deleteLinkTarget.id
+    ) {
+      toast.warning("Hãy dừng phát livestream trước khi xóa tab link này.");
+      setDeleteLinkTarget(null);
+      return;
+    }
+
+    const { id: delId, name: delName } = deleteLinkTarget;
+    const existing = state.courtOverlays?.[delId];
+    const existingTs = typeof existing?.updatedAt === "number" ? existing.updatedAt : 0;
+    const nextTs = Math.max(Date.now(), existingTs + 1, lastMonotonicTsRef.current + 1);
+    lastMonotonicTsRef.current = nextTs;
+
+    const remaining = createdLinks.filter((l) => l.id !== delId);
+    const nextActive = remaining[0] || null;
+    hydratedLinkIdRef.current = "";
+    removePrivateLinkConfig(delId);
+
+    update({
+      courtOverlays: {
+        ...(state.courtOverlays || {}),
+        [delId]: {
+          ...(existing || { id: delId, name: delName }),
+          deleted: true,
+          updatedAt: nextTs,
+        },
+      },
+    });
+
+    if (nextActive) {
+      setSelectedLinkId(nextActive.id);
+      hydrateConfigFromLink(nextActive);
+    } else {
+      setSelectedLinkId("");
+      configRef.current = DEFAULT_CONFIG;
+      setConfig(DEFAULT_CONFIG);
+      try {
+        localStorage.removeItem(ACTIVE_LINK_STORAGE_KEY);
+      } catch {}
+    }
+    setDeleteLinkTarget(null);
+    toast.success(`Đã xóa link "${delName}"`);
   };
 
   // ---------------- ĐĂNG NHẬP YOUTUBE / FACEBOOK & TỰ LẤY KHÓA LUỒNG ----------------
@@ -1635,7 +1998,7 @@ function LivestreamPage() {
 
   // Canvas compositor loop (runs smoothly whenever not in DOM-only overlay mode)
   useEffect(() => {
-    if (isOverlayMode) return;
+    if (isOverlayMode || isReadOnly) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
@@ -1780,31 +2143,33 @@ function LivestreamPage() {
           ctx.fillStyle = hexToRgba(rowHex, opacityAlpha);
           ctx.fillRect(teamAreaX, ry, teamAreaW, rowH);
 
-          // Team name + serve indicator dot(s) after team name (1 circle = lượt 1, 2 circles = lượt 2)
+          // Team name + vertical serve indicator dot(s) aligned at the right edge next to score box
           const nameOffsetX = teamAreaX + 14 * scale;
           const dotCount = isServing ? (snap.serverNum === 2 ? 2 : 1) : 0;
-          const dotR = 4.8 * scale;
-          const dotGap = 5 * scale;
-          const dotsSpace =
-            dotCount > 0 ? 10 * scale + dotCount * (dotR * 2) + (dotCount - 1) * dotGap : 0;
+          const dotR = 4.2 * scale;
+          const dotGap = 4.5 * scale;
+          const dotsReserveW =
+            dotCount > 0 ? 10 * scale + dotR * 2 + 12 * scale : 10 * scale;
 
           ctx.fillStyle = cfg.hudTextColor;
           ctx.font = `700 ${Math.round(18.5 * scale)}px "Be Vietnam Pro", sans-serif`;
           ctx.textAlign = "left";
           ctx.textBaseline = "middle";
-          const availNameW = teamAreaX + teamAreaW - nameOffsetX - 10 * scale - dotsSpace;
+          const availNameW = teamAreaX + teamAreaW - nameOffsetX - dotsReserveW;
           const drawnName = truncateTextToWidth(ctx, name, Math.max(24 * scale, availNameW));
           ctx.fillText(drawnName, nameOffsetX, ry + rowH / 2 + 0.5);
 
           if (dotCount > 0) {
-            const nameW = ctx.measureText(drawnName).width;
-            const firstDotCenterX = nameOffsetX + nameW + 10 * scale + dotR;
+            const dotCenterX = x + boxW - scoreColW - 12 * scale - dotR;
+            const centerY = ry + rowH / 2;
+            const totalDotsH = dotCount * (dotR * 2) + (dotCount - 1) * dotGap;
+            const firstDotCenterY = centerY - totalDotsH / 2 + dotR;
             ctx.fillStyle = cfg.hudAccentColor;
             for (let i = 0; i < dotCount; i++) {
               ctx.beginPath();
               ctx.arc(
-                firstDotCenterX + i * (dotR * 2 + dotGap),
-                ry + rowH / 2,
+                dotCenterX,
+                firstDotCenterY + i * (dotR * 2 + dotGap),
                 dotR,
                 0,
                 Math.PI * 2,
@@ -1863,7 +2228,7 @@ function LivestreamPage() {
     renderFrame();
     const intervalId = setInterval(renderFrame, Math.round(1000 / profile.fps));
     return () => clearInterval(intervalId);
-  }, [isOverlayMode, profile.width, profile.height, profile.fps]);
+  }, [isOverlayMode, isReadOnly, activeLink?.id, profile.width, profile.height, profile.fps]);
 
   const stopCameraTracks = useCallback(() => {
     if (cameraStreamRef.current) {
@@ -2252,24 +2617,24 @@ function LivestreamPage() {
 
   const buildOverlayUrl = useCallback(
     (tourIdOverride?: string) => {
-      if (typeof window === "undefined") return "";
+      if (typeof window === "undefined" || !activeLink?.id) return "";
       const params = new URLSearchParams();
       params.set("overlay", "1");
       const tid = tourIdOverride || activeTournamentId || state.id;
       if (tid) params.set("live", tid);
-      if (config.selectedCourt) {
-        params.set("court", config.selectedCourt);
-      }
+      params.set("link", activeLink.id);
       params.set("bg", "transparent");
       return `${window.location.origin}/#/livestream?${params.toString()}`;
     },
-    [activeTournamentId, state.id, config.selectedCourt],
+    [activeTournamentId, state.id, activeLink?.id],
   );
 
   const overlayUrl = useMemo(() => buildOverlayUrl(), [buildOverlayUrl]);
 
   const ensurePublishedOverlayUrl = async (): Promise<string> => {
-    syncCourtOverlayToTournament(config);
+    if (activeLink?.id) {
+      syncActiveLinkToTournament(configRef.current, activeLink.id);
+    }
     let tid = activeTournamentId || state.id;
     if (!tid && !isReadOnly) {
       try {
@@ -2282,13 +2647,14 @@ function LivestreamPage() {
 
   const handleCopyOverlay = async () => {
     const finalUrl = await ensurePublishedOverlayUrl();
+    if (!finalUrl) return;
     try {
       await navigator.clipboard.writeText(finalUrl);
       setCopiedOverlay(true);
       toast.success(
-        config.selectedCourt
-          ? `Đã sao chép Link Overlay cố định cho ${config.selectedCourt}!`
-          : "Đã sao chép Link Overlay bảng tỉ số!",
+        activeLink?.name
+          ? `Đã sao chép Link cố định "${activeLink.name}"!`
+          : "Đã sao chép Link Overlay cố định!",
       );
       setTimeout(() => setCopiedOverlay(false), 2000);
     } catch {
@@ -2335,7 +2701,7 @@ function LivestreamPage() {
     const logoRadius = Math.round(8 * s);
     const scoreColW = Math.round(68 * s);
     const teamMinW = Math.round(180 * s);
-    const dotSize = Math.max(7, Math.round(10 * s));
+    const dotSize = Math.max(6, Math.round(8.5 * s));
 
     const isCustomPos = overlayPosParam === "custom";
     const cornerFlexClass =
@@ -2470,13 +2836,14 @@ function LivestreamPage() {
                 className="grid items-stretch"
                 style={{
                   gridTemplateColumns: `minmax(${teamMinW}px, 1fr) ${scoreColW}px`,
+                  minHeight: `${Math.round(44 * s)}px`,
                 }}
               >
                 <div
-                  className="flex items-center min-w-0"
+                  className="flex items-center justify-between min-w-0"
                   style={{
-                    gap: `${Math.round(8 * s)}px`,
-                    padding: `${Math.round(9 * s)}px ${Math.round(14 * s)}px`,
+                    gap: `${Math.round(10 * s)}px`,
+                    padding: `${Math.round(8 * s)}px ${Math.round(12 * s)}px ${Math.round(8 * s)}px ${Math.round(14 * s)}px`,
                     backgroundColor: hexToRgba(row.rowBg, opAlpha),
                     color: overlayTheme.hudTextColor,
                     borderTop:
@@ -2486,7 +2853,7 @@ function LivestreamPage() {
                   }}
                 >
                   <span
-                    className="truncate font-bold"
+                    className="truncate font-bold min-w-0 flex-1"
                     style={{
                       fontSize: `${Math.round(17.5 * s)}px`,
                       lineHeight: 1.2,
@@ -2496,8 +2863,8 @@ function LivestreamPage() {
                   </span>
                   {row.serving && (
                     <span
-                      className="inline-flex items-center shrink-0"
-                      style={{ gap: `${Math.max(3, Math.round(4 * s))}px` }}
+                      className="flex flex-col items-center justify-center shrink-0"
+                      style={{ gap: `${Math.max(3, Math.round(4.5 * s))}px` }}
                       aria-label={
                         snapshot.serverNum === 2 ? "Lượt giao 2" : "Đang giao bóng"
                       }
@@ -2611,216 +2978,379 @@ function LivestreamPage() {
         }}
       />
 
-      {/* Header studio */}
-      <div className="flex flex-col gap-3 border-b border-line/15 pb-4 lg:flex-row lg:items-center lg:justify-between">
-        <div>
+      {/* Header studio + Tabs link đã tạo */}
+      <div className="space-y-4 border-b border-line/15 pb-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <h1
             className="font-head text-3xl font-extrabold uppercase tracking-tight text-[#0a3320] sm:text-4xl"
             style={{ color: "#0a3320" }}
           >
             Livestream sân đấu
           </h1>
-        </div>
 
-        {/* Bộ chọn: Nội dung -> Vòng -> Chọn trận (lưu giữ khi chuyển tab) */}
-        <div className="flex flex-wrap items-center gap-2">
-          {/* 1. Chọn Nội dung */}
-          <select
-            value={effectiveEventId}
-            onChange={(e) => {
-              const nextEvId = e.target.value;
-              const nextEvMatches =
-                nextEvId === "all"
-                  ? state.matches || []
-                  : (state.matches || []).filter((m) => m.eventId === nextEvId);
-              const firstMatch =
-                nextEvMatches.find((m) => m.status === "live") ??
-                nextEvMatches.find((m) => m.status === "pending") ??
-                nextEvMatches[0];
-              setConfig((c) => ({
-                ...c,
-                selectedEventId: nextEvId,
-                selectedRoundKey: "all",
-                selectedMatchId: firstMatch?.id || "",
-              }));
-            }}
-            className="field !w-auto max-w-[200px] min-h-[44px] !py-2 !px-3 text-sm font-semibold"
-            aria-label="Chọn nội dung thi đấu"
-          >
-            <option value="all">Tất cả nội dung</option>
-            {(state.events || []).map((ev) => (
-              <option key={ev.id} value={ev.id}>
-                {ev.name}
-              </option>
-            ))}
-          </select>
-
-          {/* 2. Chọn Vòng */}
-          <select
-            value={effectiveRoundKey}
-            onChange={(e) => {
-              const nextRound = e.target.value;
-              const nextRoundMatches =
-                nextRound === "all"
-                  ? matchesInSelectedEvent
-                  : matchesInSelectedEvent.filter(
-                      (m) => getMatchRoundMeta(m).key === nextRound,
-                    );
-              const firstMatch =
-                nextRoundMatches.find((m) => m.status === "live") ??
-                nextRoundMatches.find((m) => m.status === "pending") ??
-                nextRoundMatches[0];
-              setConfig((c) => ({
-                ...c,
-                selectedEventId: effectiveEventId,
-                selectedRoundKey: nextRound,
-                selectedMatchId: firstMatch?.id || "",
-              }));
-            }}
-            className="field !w-auto max-w-[190px] min-h-[44px] !py-2 !px-3 text-sm font-semibold"
-            aria-label="Chọn vòng đấu"
-          >
-            <option value="all">Tất cả vòng</option>
-            {roundOptions.map((r) => (
-              <option key={r.key} value={r.key}>
-                {r.label}
-              </option>
-            ))}
-          </select>
-
-          {/* 3. Chọn Trận (có ô nhập tìm tên VĐV) */}
-          <div className="relative" ref={matchDropdownRef}>
+          {createdLinks.length > 0 && (
             <button
               type="button"
               onClick={() => {
-                setMatchDropdownOpen((prev) => !prev);
-                setMatchSearchQuery("");
+                setNewLinkName("");
+                setNewLinkCourt("");
+                setCreateLinkModalOpen(true);
               }}
-              className="field !w-full sm:!w-[270px] min-h-[44px] !py-2 !px-3 text-sm font-semibold flex items-center justify-between gap-2 text-left cursor-pointer"
-              aria-label="Chọn trận đấu phát livestream"
-              aria-expanded={matchDropdownOpen}
+              className="btn-accent min-h-[42px] px-4 py-2 text-xs sm:text-sm font-bold cursor-pointer"
             >
-              <span className="truncate">
-                {(() => {
-                  const current = activeMatch;
-                  if (!current) return "Chưa có trận nào";
-                  const a = getMatchEntryA(current, state.entries);
-                  const b = getMatchEntryB(current, state.entries);
-                  const prefix =
-                    current.status === "live"
-                      ? "[Đang đấu] "
-                      : current.status === "done"
-                        ? "[Xong] "
-                        : "";
-                  return `${prefix}${a ? entryName(a) : current.customPlaceholderA || "Đội A"} vs ${
-                    b ? entryName(b) : current.customPlaceholderB || "Đội B"
-                  }`;
-                })()}
-              </span>
-              <ChevronDown className="size-4 shrink-0 text-line/60" />
+              <Plus className="size-4 shrink-0" />
+              <span>Tạo livestream mới</span>
             </button>
+          )}
+        </div>
 
-            {matchDropdownOpen && (
-              <div className="absolute right-0 top-full z-50 mt-1.5 w-[min(92vw,340px)] rounded-xl border border-line/20 bg-card p-2 shadow-2xl">
-                <div className="relative flex items-center">
-                  <Search className="pointer-events-none absolute left-2.5 size-4 text-line/50" />
-                  <input
-                    type="text"
-                    autoFocus
-                    value={matchSearchQuery}
-                    onChange={(e) => setMatchSearchQuery(e.target.value)}
-                    placeholder="Nhập tên VĐV để tìm trận..."
-                    className="field !py-2 !pl-8 !pr-8 text-xs font-medium"
-                  />
-                  {matchSearchQuery && (
+        {/* Nếu chưa có livestream nào -> Chỉ hiện duy nhất nút Tạo livestream */}
+        {createdLinks.length === 0 ? (
+          <div className="panel flex items-center justify-center p-10">
+            <button
+              type="button"
+              onClick={() => {
+                setNewLinkName("");
+                setNewLinkCourt("");
+                setCreateLinkModalOpen(true);
+              }}
+              className="btn-accent min-h-[48px] px-6 py-3 text-sm sm:text-base font-extrabold cursor-pointer shadow-sm"
+            >
+              <Plus className="size-5 shrink-0" />
+              <span>Tạo livestream</span>
+            </button>
+          </div>
+        ) : (
+          <>
+            {/* Hàng Tab cạnh nhau theo tên người dùng đã tạo */}
+            <div
+              role="tablist"
+              aria-label="Danh sách Link Livestream"
+              className="flex flex-wrap items-center gap-2"
+            >
+              {createdLinks.map((lnk) => {
+                const isActive = lnk.id === activeLink?.id;
+                return (
+                  <div
+                    key={lnk.id}
+                    className={`inline-flex h-[40px] items-center rounded-xl border bg-card text-ink transition-all duration-200 ${
+                      isActive
+                        ? "border-[#FF5C00] shadow-[0_0_0_3px_rgba(255,92,0,0.22),0_0_16px_rgba(255,92,0,0.34)]"
+                        : "border-line/20 hover:border-[#FF5C00]/50 hover:bg-card"
+                    }`}
+                  >
                     <button
                       type="button"
-                      onClick={() => setMatchSearchQuery("")}
-                      aria-label="Xóa từ khóa tìm trận"
-                      className="absolute right-2 grid size-6 place-items-center rounded text-line/50 hover:text-ink cursor-pointer"
+                      role="tab"
+                      aria-selected={isActive}
+                      onClick={() => handleSelectLinkTab(lnk.id)}
+                      className="inline-flex h-full items-center px-3.5 text-xs sm:text-sm font-bold leading-none cursor-pointer"
                     >
-                      <X className="size-3.5" />
+                      <span>{lnk.name}</span>
                     </button>
-                  )}
-                </div>
 
-                <div className="mt-1.5 max-h-64 overflow-y-auto divide-y divide-line/10">
-                  {(() => {
-                    const normQ = normalizeSearchText(matchSearchQuery);
-                    const filtered = matchesList.filter((m) => {
-                      if (!normQ) return true;
-                      const a = getMatchEntryA(m, state.entries);
-                      const b = getMatchEntryB(m, state.entries);
-                      const text = normalizeSearchText(
-                        `${a ? entryName(a) : m.customPlaceholderA || ""} ${
-                          b ? entryName(b) : m.customPlaceholderB || ""
-                        }`,
-                      );
-                      return text.includes(normQ);
-                    });
-
-                    if (filtered.length === 0) {
-                      return (
-                        <div className="px-3 py-4 text-center text-xs text-line/60">
-                          Không tìm thấy trận đấu phù hợp
-                        </div>
-                      );
-                    }
-
-                    return filtered.map((m) => {
-                      const a = getMatchEntryA(m, state.entries);
-                      const b = getMatchEntryB(m, state.entries);
-                      const isSelected = activeMatch?.id === m.id;
-                      const subTag =
-                        m.stage === "ko"
-                          ? m.koRound || `Vòng ${m.round}`
-                          : m.groupName || `Vòng ${m.round}`;
-                      return (
+                    {isActive && (
+                      <div className="flex h-full items-center gap-0.5 pr-1.5">
+                        <span className="mr-1 h-4 w-px bg-line/15 shrink-0" aria-hidden="true" />
                         <button
-                          key={m.id}
                           type="button"
-                          onClick={() => {
-                            setConfig((c) => ({
-                              ...c,
-                              selectedEventId: effectiveEventId,
-                              selectedRoundKey: effectiveRoundKey,
-                              selectedMatchId: m.id,
-                            }));
-                            setMatchDropdownOpen(false);
-                            setMatchSearchQuery("");
-                          }}
-                          className={`w-full rounded-lg px-2.5 py-2 text-left text-xs transition flex items-center justify-between gap-2 cursor-pointer ${
-                            isSelected
-                              ? "bg-[#0a3320]/10 font-bold text-[#0a3320]"
-                              : "text-ink hover:bg-secondary/60"
-                          }`}
+                          onClick={() =>
+                            setRenameLinkTarget({ id: lnk.id, name: lnk.name || "" })
+                          }
+                          title="Đổi tên livestream"
+                          aria-label={`Đổi tên ${lnk.name}`}
+                          className="inline-flex size-7 items-center justify-center rounded-lg text-line/70 hover:bg-secondary/70 hover:text-ink cursor-pointer"
                         >
-                          <span className="truncate">
-                            {m.status === "live" && (
-                              <span className="mr-1.5 font-extrabold text-accent">[Đang đấu]</span>
-                            )}
-                            {m.status === "done" && (
-                              <span className="mr-1.5 font-semibold text-line/55">[Xong]</span>
-                            )}
-                            {a ? entryName(a) : m.customPlaceholderA || "Đội A"} vs{" "}
-                            {b ? entryName(b) : m.customPlaceholderB || "Đội B"}
-                            {subTag && (
-                              <span className="ml-1.5 text-[10px] font-medium text-line/55">
-                                · {subTag}
-                              </span>
-                            )}
-                          </span>
-                          {isSelected && <Check className="size-3.5 shrink-0 text-[#0a3320]" />}
+                          <Pencil className="size-3.5 block" />
                         </button>
-                      );
-                    });
-                  })()}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDeleteLinkTarget({ id: lnk.id, name: lnk.name || "" })
+                          }
+                          title="Xóa livestream"
+                          aria-label={`Xóa ${lnk.name}`}
+                          className="inline-flex size-7 items-center justify-center rounded-lg text-line/70 hover:bg-destructive/10 hover:text-destructive cursor-pointer"
+                        >
+                          <Trash2 className="size-3.5 block" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Bộ chọn trong tab đang mở: Gán sân (tự chạy theo sân) HOẶC Không gán sân (chọn thủ công Nội dung -> Vòng -> Trận) */}
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-line/15 bg-card/85 p-2.5 sm:p-3">
+              <select
+                value={config.selectedCourt}
+                onChange={(e) => {
+                  const nextCourt = e.target.value;
+                  setConfig((c) => ({
+                    ...c,
+                    selectedCourt: nextCourt,
+                  }));
+                }}
+                className="field !w-auto min-w-[165px] max-w-[230px] min-h-[44px] !py-2 !px-3 text-sm font-bold text-[#0a3320]"
+                aria-label="Chọn sân đấu"
+              >
+                <option value="">Không gán sân</option>
+                {(state.courts || []).map((courtName) => (
+                  <option key={courtName} value={courtName}>
+                    {courtName}
+                  </option>
+                ))}
+              </select>
+
+              {config.selectedCourt ? (
+                <div className="flex flex-1 min-w-[220px] items-center justify-between gap-2 rounded-lg border border-[#0a3320]/20 bg-[#0a3320]/5 px-3 py-2 text-xs sm:text-sm">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className={`size-2.5 rounded-full shrink-0 ${
+                        activeMatch?.status === "live"
+                          ? "bg-red-600 animate-pulse"
+                          : activeMatch
+                            ? "bg-[#0a3320]"
+                            : "bg-line/40"
+                      }`}
+                    />
+                    <span className="truncate font-semibold text-ink">
+                      {activeMatch ? (
+                        <>
+                          {activeMatch.status === "live"
+                            ? "Đang đấu: "
+                            : activeMatch.status === "done"
+                              ? "Vừa xong: "
+                              : "Sắp đấu: "}
+                          <strong>
+                            {(() => {
+                              const a = getMatchEntryA(activeMatch, state.entries);
+                              const b = getMatchEntryB(activeMatch, state.entries);
+                              return `${a ? entryName(a) : activeMatch.customPlaceholderA || "Đội A"} vs ${
+                                b ? entryName(b) : activeMatch.customPlaceholderB || "Đội B"
+                              }`;
+                            })()}
+                          </strong>
+                        </>
+                      ) : (
+                        `Chờ trận đấu bắt đầu trên ${config.selectedCourt}`
+                      )}
+                    </span>
+                  </div>
+                  <span className="shrink-0 text-[11px] font-bold text-[#0a3320]">
+                    Tự cập nhật theo {config.selectedCourt}
+                  </span>
                 </div>
-              </div>
-            )}
-          </div>
-        </div>
+              ) : (
+                <>
+                  {/* 1. Chọn Nội dung */}
+                  <select
+                    value={effectiveEventId}
+                    onChange={(e) => {
+                      const nextEvId = e.target.value;
+                      const nextEvMatches =
+                        nextEvId === "all"
+                          ? state.matches || []
+                          : (state.matches || []).filter((m) => m.eventId === nextEvId);
+                      const firstMatch =
+                        nextEvMatches.find((m) => m.status === "live") ??
+                        nextEvMatches.find((m) => m.status === "pending") ??
+                        nextEvMatches[0];
+                      setConfig((c) => ({
+                        ...c,
+                        selectedEventId: nextEvId,
+                        selectedRoundKey: "all",
+                        selectedMatchId: firstMatch?.id || "",
+                      }));
+                    }}
+                    className="field !w-auto max-w-[200px] min-h-[44px] !py-2 !px-3 text-sm font-semibold"
+                    aria-label="Chọn nội dung thi đấu"
+                  >
+                    <option value="all">Tất cả nội dung</option>
+                    {(state.events || []).map((ev) => (
+                      <option key={ev.id} value={ev.id}>
+                        {ev.name}
+                      </option>
+                    ))}
+                  </select>
+
+                  {/* 2. Chọn Vòng */}
+                  <select
+                    value={effectiveRoundKey}
+                    onChange={(e) => {
+                      const nextRound = e.target.value;
+                      const nextRoundMatches =
+                        nextRound === "all"
+                          ? matchesInSelectedEvent
+                          : matchesInSelectedEvent.filter(
+                              (m) => getMatchRoundMeta(m).key === nextRound,
+                            );
+                      const firstMatch =
+                        nextRoundMatches.find((m) => m.status === "live") ??
+                        nextRoundMatches.find((m) => m.status === "pending") ??
+                        nextRoundMatches[0];
+                      setConfig((c) => ({
+                        ...c,
+                        selectedEventId: effectiveEventId,
+                        selectedRoundKey: nextRound,
+                        selectedMatchId: firstMatch?.id || "",
+                      }));
+                    }}
+                    className="field !w-auto max-w-[190px] min-h-[44px] !py-2 !px-3 text-sm font-semibold"
+                    aria-label="Chọn vòng đấu"
+                  >
+                    <option value="all">Tất cả vòng</option>
+                    {roundOptions.map((r) => (
+                      <option key={r.key} value={r.key}>
+                        {r.label}
+                      </option>
+                    ))}
+                  </select>
+
+                  {/* 3. Chọn Trận (có ô nhập tìm tên VĐV) */}
+                  <div
+                    className="relative flex-1 min-w-[210px] sm:flex-initial"
+                    ref={matchDropdownRef}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMatchDropdownOpen((prev) => !prev);
+                        setMatchSearchQuery("");
+                      }}
+                      className="field !w-full sm:!w-[270px] min-h-[44px] !py-2 !px-3 text-sm font-semibold flex items-center justify-between gap-2 text-left cursor-pointer"
+                      aria-label="Chọn trận đấu phát livestream"
+                      aria-expanded={matchDropdownOpen}
+                    >
+                      <span className="truncate">
+                        {(() => {
+                          const current = activeMatch;
+                          if (!current) return "Chưa có trận nào";
+                          const a = getMatchEntryA(current, state.entries);
+                          const b = getMatchEntryB(current, state.entries);
+                          const prefix =
+                            current.status === "live"
+                              ? "[Đang đấu] "
+                              : current.status === "done"
+                                ? "[Xong] "
+                                : "";
+                          return `${prefix}${a ? entryName(a) : current.customPlaceholderA || "Đội A"} vs ${
+                            b ? entryName(b) : current.customPlaceholderB || "Đội B"
+                          }`;
+                        })()}
+                      </span>
+                      <ChevronDown className="size-4 shrink-0 text-line/60" />
+                    </button>
+
+                    {matchDropdownOpen && (
+                      <div className="absolute right-0 top-full z-50 mt-1.5 w-[min(92vw,340px)] rounded-xl border border-line/20 bg-card p-2 shadow-2xl">
+                        <div className="relative flex items-center">
+                          <Search className="pointer-events-none absolute left-2.5 size-4 text-line/50" />
+                          <input
+                            type="text"
+                            autoFocus
+                            value={matchSearchQuery}
+                            onChange={(e) => setMatchSearchQuery(e.target.value)}
+                            placeholder="Nhập tên VĐV để tìm trận..."
+                            className="field !py-2 !pl-8 !pr-8 text-xs font-medium"
+                          />
+                          {matchSearchQuery && (
+                            <button
+                              type="button"
+                              onClick={() => setMatchSearchQuery("")}
+                              aria-label="Xóa từ khóa tìm trận"
+                              className="absolute right-2 grid size-6 place-items-center rounded text-line/50 hover:text-ink cursor-pointer"
+                            >
+                              <X className="size-3.5" />
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="mt-1.5 max-h-64 overflow-y-auto divide-y divide-line/10">
+                          {(() => {
+                            const normQ = normalizeSearchText(matchSearchQuery);
+                            const filtered = matchesList.filter((m) => {
+                              if (!normQ) return true;
+                              const a = getMatchEntryA(m, state.entries);
+                              const b = getMatchEntryB(m, state.entries);
+                              const text = normalizeSearchText(
+                                `${a ? entryName(a) : m.customPlaceholderA || ""} ${
+                                  b ? entryName(b) : m.customPlaceholderB || ""
+                                }`,
+                              );
+                              return text.includes(normQ);
+                            });
+
+                            if (filtered.length === 0) {
+                              return (
+                                <div className="px-3 py-4 text-center text-xs text-line/60">
+                                  Không tìm thấy trận đấu phù hợp
+                                </div>
+                              );
+                            }
+
+                            return filtered.map((m) => {
+                              const a = getMatchEntryA(m, state.entries);
+                              const b = getMatchEntryB(m, state.entries);
+                              const isSelected = activeMatch?.id === m.id;
+                              const subTag =
+                                m.stage === "ko"
+                                  ? m.koRound || `Vòng ${m.round}`
+                                  : m.groupName || `Vòng ${m.round}`;
+                              return (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setConfig((c) => ({
+                                      ...c,
+                                      selectedEventId: effectiveEventId,
+                                      selectedRoundKey: effectiveRoundKey,
+                                      selectedMatchId: m.id,
+                                    }));
+                                    setMatchDropdownOpen(false);
+                                    setMatchSearchQuery("");
+                                  }}
+                                  className={`w-full rounded-lg px-2.5 py-2 text-left text-xs transition flex items-center justify-between gap-2 cursor-pointer ${
+                                    isSelected
+                                      ? "bg-[#0a3320]/10 font-bold text-[#0a3320]"
+                                      : "text-ink hover:bg-secondary/60"
+                                  }`}
+                                >
+                                  <span className="truncate">
+                                    {m.status === "live" && (
+                                      <span className="mr-1.5 font-extrabold text-accent">[Đang đấu]</span>
+                                    )}
+                                    {m.status === "done" && (
+                                      <span className="mr-1.5 font-semibold text-line/55">[Xong]</span>
+                                    )}
+                                    {a ? entryName(a) : m.customPlaceholderA || "Đội A"} vs{" "}
+                                    {b ? entryName(b) : m.customPlaceholderB || "Đội B"}
+                                    {subTag && (
+                                      <span className="ml-1.5 text-[10px] font-medium text-line/55">
+                                        · {subTag}
+                                      </span>
+                                    )}
+                                  </span>
+                                  {isSelected && <Check className="size-3.5 shrink-0 text-[#0a3320]" />}
+                                </button>
+                              );
+                            });
+                          })()}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          </>
+        )}
       </div>
+
+      {activeLink && (
+        <>
 
       {/* Cảnh báo lỗi kết nối / quyền camera */}
       {errorDetail && (
@@ -2833,8 +3363,10 @@ function LivestreamPage() {
         </div>
       )}
 
-      {/* MÀN HÌNH LIVESTREAM TOÀN CHIỀU RỘNG + BÌNH LUẬN TRỰC TIẾP + DOCK ĐIỀU KHIỂN */}
-      <div className="panel p-3 sm:p-4 space-y-3">
+      {/* MÀN HÌNH LIVESTREAM BÊN TRÁI + STREAMKEY, LINK OVERLAY & CÀI ĐẶT BÊN PHẢI */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 items-stretch">
+        <div className="lg:col-span-7 flex flex-col">
+          <div className="panel p-3 sm:p-4 flex-1 flex flex-col gap-3">
         {(() => {
           const isPortraitAspect = config.aspect === "9:16";
           const formatCommentTime = (iso: string) => {
@@ -2858,7 +3390,7 @@ function LivestreamPage() {
               className={
                 isPortraitAspect
                   ? "absolute inset-0 flex flex-col rounded-xl border border-line/15 bg-paper/75 overflow-hidden"
-                  : "w-full flex flex-col rounded-xl border border-line/15 bg-paper/75 overflow-hidden"
+                  : "w-full lg:flex-1 lg:min-h-[120px] flex flex-col rounded-xl border border-line/15 bg-paper/75 overflow-hidden"
               }
             >
               {/* Thanh tiêu đề ô Bình luận trực tiếp (tự đồng bộ theo nền tảng + Khóa luồng) */}
@@ -2909,7 +3441,7 @@ function LivestreamPage() {
               </div>
 
               {/* Vùng hiển thị danh sách bình luận: ngang (nhiều cột) cho 16:9, dọc (1 cột cao) cho 9:16 */}
-              <div className="relative flex-1 min-h-0">
+              <div className="relative flex-1 min-h-0 flex flex-col">
                 <div
                   ref={commentScrollRef}
                   onScroll={(e) => {
@@ -2924,8 +3456,8 @@ function LivestreamPage() {
                   }}
                   className={
                     isPortraitAspect
-                      ? "h-full overflow-y-auto p-2 space-y-1.5"
-                      : "max-h-[188px] min-h-[100px] overflow-y-auto p-2.5"
+                      ? "flex-1 min-h-0 overflow-y-auto p-2 space-y-1.5"
+                      : "max-h-[188px] min-h-[100px] lg:max-h-none lg:h-0 lg:min-h-[110px] lg:flex-1 overflow-y-auto p-2.5"
                   }
                 >
                   {streamComments.length === 0 ? (
@@ -3264,9 +3796,9 @@ function LivestreamPage() {
 
           if (isPortraitAspect) {
             return (
-              <div className="flex items-stretch gap-2.5 sm:gap-3">
+              <div className="flex items-stretch gap-2.5 sm:gap-3 lg:flex-1 lg:min-h-0">
                 {/* Màn hình dọc 9:16 bên trái */}
-                <div className="flex items-center justify-center overflow-hidden rounded-xl bg-[#08140e] w-[52%] sm:w-auto sm:h-[500px] lg:h-[560px] shrink-0">
+                <div className="flex items-center justify-center overflow-hidden rounded-xl bg-[#08140e] w-[52%] sm:w-auto sm:h-[500px] lg:h-[580px] xl:h-[620px] shrink-0">
                   {stageCanvasBox}
                 </div>
                 {/* Bình luận trực tiếp dọc ngay cạnh bên phải */}
@@ -3276,9 +3808,9 @@ function LivestreamPage() {
           }
 
           return (
-            <div className="space-y-3">
+            <div className="flex flex-col gap-3 lg:flex-1 lg:min-h-0">
               {/* Màn hình ngang 16:9 */}
-              <div className="flex w-full items-center justify-center overflow-hidden rounded-xl bg-[#08140e]">
+              <div className="flex w-full shrink-0 items-center justify-center overflow-hidden rounded-xl bg-[#08140e]">
                 {stageCanvasBox}
               </div>
               {/* Bình luận trực tiếp ngang ngay bên dưới */}
@@ -3288,7 +3820,7 @@ function LivestreamPage() {
         })()}
 
         {/* Hàng nút điều khiển dễ chạm (Thumb Zone >= 44px) */}
-        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 pt-1">
+        <div className="grid shrink-0 grid-cols-2 gap-2.5 sm:grid-cols-4 pt-1">
           <button
             type="button"
             onClick={() => {
@@ -3390,7 +3922,7 @@ function LivestreamPage() {
           {relayReady === false && (
             <div className="mt-2 flex flex-col items-center gap-1.5 text-center">
               <p className="text-xs font-semibold text-destructive">
-                Máy chủ hiện chưa kết nối được bộ chuyển tiếp FFmpeg để đẩy luồng RTMPS. Bạn có thể bấm kiểm tra lại hoặc dùng Link Overlay bên dưới cho app Prism Live / OBS.
+                Máy chủ hiện chưa kết nối được bộ chuyển tiếp FFmpeg để đẩy luồng RTMPS. Bạn có thể bấm kiểm tra lại hoặc dùng Link Overlay bên cạnh cho app Prism Live / OBS.
               </p>
               <button
                 type="button"
@@ -3403,212 +3935,12 @@ function LivestreamPage() {
           )}
         </div>
       </div>
-
-      {/* HÀNG DƯỚI: CÀI ĐẶT BÊN TRÁI + STREAMKEY & LINK OVERLAY BÊN PHẢI */}
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 items-start">
-        {/* CỘT TRÁI: CÀI ĐẶT */}
-        <div className="lg:col-span-7 xl:col-span-8">
-          <div className="panel p-4 space-y-4">
-            <div className="flex min-h-[28px] items-center justify-between gap-2 border-b border-line/10 pb-2.5">
-              <div className="flex items-center gap-2">
-                <Settings className="size-4 text-[#0a3320]" />
-                <h2 className="font-head text-base font-bold text-ink">Cài đặt</h2>
-              </div>
-              <button
-                type="button"
-                onClick={() =>
-                  setConfig((c) => ({
-                    ...c,
-                    ...DEFAULT_HUD_THEME,
-                  }))
-                }
-                className="inline-flex items-center gap-1 text-xs font-semibold text-line/70 hover:text-ink cursor-pointer"
-                title="Đặt lại toàn bộ màu bảng tỉ số về mặc định"
-              >
-                <RotateCcw className="size-3.5" />
-                Khôi phục màu mặc định
-              </button>
-            </div>
-
-            <div className="grid grid-cols-[1fr_auto] gap-3 sm:grid-cols-[1fr_1fr_auto] items-start">
-              <div className="col-span-2 sm:col-span-1 flex flex-col gap-1.5">
-                <span className="block text-xs font-semibold leading-4 text-line/75">Khung hình</span>
-                <div className="grid h-[44px] grid-cols-2 gap-1 rounded-lg bg-secondary/60 p-1 ring-1 ring-line/15 text-xs items-stretch">
-                  {(["16:9", "9:16"] as const).map((ratio) => (
-                    <button
-                      key={ratio}
-                      type="button"
-                      disabled={streamStatus === "live" || streamStatus === "connecting"}
-                      onClick={() => setConfig((c) => ({ ...c, aspect: ratio }))}
-                      className={`h-full rounded-md font-bold transition cursor-pointer ${
-                        config.aspect === ratio
-                          ? "bg-card text-ink shadow-2xs ring-1 ring-line/10"
-                          : "text-line/70 hover:text-ink"
-                      }`}
-                    >
-                      {ratio === "16:9" ? "16:9 Ngang" : "9:16 Dọc"}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <label className="flex flex-col gap-1.5">
-                <span className="block text-xs font-semibold leading-4 text-line/75">Chất lượng</span>
-                <select
-                  disabled={streamStatus === "live" || streamStatus === "connecting"}
-                  value={config.quality}
-                  onChange={(e) =>
-                    setConfig((c) => ({ ...c, quality: e.target.value as VideoQuality }))
-                  }
-                  className="field !h-[44px] !py-0 px-3 text-xs font-semibold"
-                >
-                  <option value="720p">720p · 30fps (Khuyên dùng)</option>
-                  <option value="1080p">1080p · 30fps</option>
-                  <option value="480p">480p · 24fps (Mạng yếu)</option>
-                </select>
-              </label>
-
-              <div className="flex flex-col gap-1.5">
-                <span className="block text-xs font-semibold leading-4 text-line/75">Vị trí</span>
-                <div
-                  className="grid h-[44px] w-[66px] grid-cols-3 grid-rows-2 gap-1 rounded-lg bg-secondary/60 p-1 ring-1 ring-line/15"
-                  role="group"
-                  aria-label="Chọn vị trí đặt bảng tỉ số"
-                >
-                  {(
-                    [
-                      { id: "top-left", label: "Trên trái" },
-                      { id: "top-center", label: "Trên giữa" },
-                      { id: "top-right", label: "Trên phải" },
-                      { id: "bottom-left", label: "Dưới trái" },
-                      { id: "bottom-center", label: "Dưới giữa" },
-                      { id: "bottom-right", label: "Dưới phải" },
-                    ] as Array<{ id: HudCorner; label: string }>
-                  ).map((pos) => {
-                    const isActive = config.hudPosition === pos.id;
-                    return (
-                      <button
-                        key={pos.id}
-                        type="button"
-                        aria-label={pos.label}
-                        title={pos.label}
-                        onClick={() => {
-                          const { xNorm, yNorm } = getCornerNormCoords(pos.id);
-                          setConfig((c) => ({
-                            ...c,
-                            hudPosition: pos.id,
-                            hudX: xNorm,
-                            hudY: yNorm,
-                          }));
-                        }}
-                        className={`rounded-[4px] transition cursor-pointer ${
-                          isActive
-                            ? "bg-[#0a3320] shadow-2xs"
-                            : "bg-card hover:bg-card/85 ring-1 ring-line/15"
-                        }`}
-                      />
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-
-            {/* Tùy chỉnh toàn bộ màu sắc ô Overlay / bảng tỉ số */}
-            <div className="space-y-3 border-t border-line/10 pt-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="block text-xs font-semibold leading-4 text-line/75">Màu sắc</span>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {HUD_THEME_PRESETS.map((preset) => (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      onClick={() =>
-                        setConfig((c) => ({
-                          ...c,
-                          ...preset.colors,
-                        }))
-                      }
-                      className="rounded-md border border-line/20 bg-card px-2.5 py-1 text-[11px] font-bold text-ink hover:bg-secondary/70 transition cursor-pointer"
-                    >
-                      {preset.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 sm:grid-rows-3 sm:grid-flow-col">
-                {(
-                  [
-                    { key: "hudHeaderBg", label: "Nền thanh trên" },
-                    { key: "hudBg", label: "Nền ô đội 1" },
-                    { key: "hudRowAltBg", label: "Nền ô đội 2" },
-                    { key: "hudHeaderText", label: "Chữ thanh trên" },
-                    { key: "hudTextColor", label: "Chữ tên đội" },
-                    { key: "hudScoreText", label: "Chữ ô điểm" },
-                    { key: "hudScoreBg", label: "Nền ô điểm" },
-                    { key: "hudBorderColor", label: "Màu viền khung" },
-                    { key: "hudAccentColor", label: "Màu nhấn / bóng" },
-                  ] as const
-                ).map((item) => (
-                  <label
-                    key={item.key}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-line/15 bg-secondary/35 px-2.5 py-2 cursor-pointer hover:bg-secondary/60 transition"
-                  >
-                    <div className="min-w-0">
-                      <span className="block text-[11px] font-bold text-ink truncate">
-                        {item.label}
-                      </span>
-                      <span className="block text-[10px] font-mono uppercase text-line/60">
-                        {item.key === "hudScoreBg" && config.hudScoreMatchRow
-                          ? "THEO Ô ĐỘI"
-                          : config[item.key]}
-                      </span>
-                    </div>
-                    <input
-                      type="color"
-                      value={config[item.key]}
-                      onChange={(e) =>
-                        setConfig((c) => ({
-                          ...c,
-                          [item.key]: e.target.value,
-                          ...(item.key === "hudScoreBg" ? { hudScoreMatchRow: false } : {}),
-                        }))
-                      }
-                      aria-label={item.label}
-                      className="size-8 shrink-0 cursor-pointer rounded-md border border-line/20 bg-transparent p-0.5"
-                    />
-                  </label>
-                ))}
-              </div>
-
-              <label className="flex items-center gap-3 pt-1 text-xs font-semibold text-ink">
-                <span className="shrink-0">Độ đậm nền ô Overlay:</span>
-                <input
-                  type="range"
-                  min={30}
-                  max={100}
-                  step={2}
-                  value={config.hudOpacity}
-                  onChange={(e) =>
-                    setConfig((c) => ({
-                      ...c,
-                      hudOpacity: Number(e.target.value),
-                    }))
-                  }
-                  className="flex-1 accent-[#0a3320] cursor-pointer"
-                />
-                <span className="w-10 text-right font-mono tabular-nums text-line/80">
-                  {config.hudOpacity}%
-                </span>
-              </label>
-            </div>
-          </div>
         </div>
 
-        {/* CỘT PHẢI: STREAMKEY & LINK OVERLAY */}
-        <div className="lg:col-span-5 xl:col-span-4 space-y-4">
+        {/* CỘT PHẢI: STREAMKEY, LINK OVERLAY & CÀI ĐẶT */}
+        <div className="lg:col-span-5 flex flex-col gap-4">
           {/* Card 1: StreamKey */}
-          <div className="panel p-4 space-y-4">
+          <div className="panel p-4 space-y-4 shrink-0">
             <div className="flex min-h-[28px] items-center justify-between gap-2 border-b border-line/10 pb-2.5">
               <div className="flex items-center gap-2">
                 <Video className="size-4 text-accent" />
@@ -3655,9 +3987,6 @@ function LivestreamPage() {
               <div className="rounded-xl border border-line/15 bg-secondary/40 p-3 space-y-2.5">
                 {!ytToken ? (
                   <div className="space-y-2">
-                    <p className="text-xs font-semibold text-ink/85">
-                      Đăng nhập kênh YouTube để tự lấy Khóa luồng & đồng bộ Live Chat:
-                    </p>
                     <button
                       type="button"
                       disabled={ytLoading || streamStatus === "live" || streamStatus === "connecting"}
@@ -3924,38 +4253,12 @@ function LivestreamPage() {
             </div>
           </div>
 
-          {/* Card 2: Link Overlay (cố định theo sân & tự đồng bộ trận/cài đặt) */}
+          {/* Card 2: Link Overlay cố định riêng của tab hiện tại */}
           <div className="panel p-4 space-y-3">
-            <div className="flex items-center justify-between gap-2 border-b border-line/10 pb-2.5">
-              <div className="flex items-center gap-2">
-                <Layers className="size-4 text-[#0a3320]" />
-                <h2 className="font-head text-base font-bold text-ink">Link Overlay</h2>
-              </div>
-              {config.selectedCourt && (
-                <span className="rounded-md bg-[#0a3320]/10 px-2 py-0.5 text-[11px] font-bold text-[#0a3320]">
-                  {config.selectedCourt}
-                </span>
-              )}
+            <div className="flex min-h-[28px] items-center gap-2 border-b border-line/10 pb-2.5">
+              <Layers className="size-4 text-[#0a3320]" />
+              <h2 className="font-head text-base font-bold text-ink">Link Overlay</h2>
             </div>
-
-            <label className="block space-y-1">
-              <span className="text-xs font-semibold text-line/75">
-                Cố định Overlay theo sân
-              </span>
-              <select
-                value={config.selectedCourt}
-                onChange={(e) => handleSelectOverlayCourt(e.target.value)}
-                className="field !py-2 text-xs font-semibold"
-                aria-label="Chọn sân cố định cho Link Overlay"
-              >
-                <option value="">Mặc định (theo Studio hiện tại)</option>
-                {(state.courts || []).map((courtName) => (
-                  <option key={courtName} value={courtName}>
-                    {courtName}
-                  </option>
-                ))}
-              </select>
-            </label>
 
             <div className="flex items-center gap-2">
               <input
@@ -3981,7 +4284,7 @@ function LivestreamPage() {
               target="_blank"
               rel="noreferrer"
               onClick={() => {
-                syncCourtOverlayToTournament(config);
+                syncActiveLinkToTournament(configRef.current, activeLink.id);
                 if (!(activeTournamentId || state.id) && !isReadOnly) {
                   void saveCurrentToArchive();
                 }
@@ -3992,8 +4295,343 @@ function LivestreamPage() {
               Mở xem thử bảng Overlay
             </a>
           </div>
+
+          {/* Card 3: Cài đặt */}
+          <div className="panel p-4 flex-1 flex flex-col justify-between gap-4">
+            <div className="space-y-4">
+            <div className="flex min-h-[28px] items-center justify-between gap-2 border-b border-line/10 pb-2.5">
+              <div className="flex items-center gap-2">
+                <Settings className="size-4 text-[#0a3320]" />
+                <h2 className="font-head text-base font-bold text-ink">Cài đặt</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  setConfig((c) => ({
+                    ...c,
+                    ...DEFAULT_HUD_THEME,
+                  }))
+                }
+                className="inline-flex items-center gap-1 text-xs font-semibold text-line/70 hover:text-ink cursor-pointer"
+                title="Đặt lại toàn bộ màu bảng tỉ số về mặc định"
+              >
+                <RotateCcw className="size-3.5" />
+                Khôi phục màu mặc định
+              </button>
+            </div>
+
+            <div className="grid grid-cols-[1fr_auto] gap-3 sm:grid-cols-[1fr_1fr_auto] items-start">
+              <div className="col-span-2 sm:col-span-1 flex flex-col gap-1.5">
+                <span className="block text-xs font-semibold leading-4 text-line/75">Khung hình</span>
+                <div className="grid h-[44px] grid-cols-2 gap-1 rounded-lg bg-secondary/60 p-1 ring-1 ring-line/15 text-xs items-stretch">
+                  {(["16:9", "9:16"] as const).map((ratio) => (
+                    <button
+                      key={ratio}
+                      type="button"
+                      disabled={streamStatus === "live" || streamStatus === "connecting"}
+                      onClick={() => setConfig((c) => ({ ...c, aspect: ratio }))}
+                      className={`h-full rounded-md font-bold transition cursor-pointer ${
+                        config.aspect === ratio
+                          ? "bg-card text-ink shadow-2xs ring-1 ring-line/10"
+                          : "text-line/70 hover:text-ink"
+                      }`}
+                    >
+                      {ratio === "16:9" ? "16:9 Ngang" : "9:16 Dọc"}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label className="flex flex-col gap-1.5">
+                <span className="block text-xs font-semibold leading-4 text-line/75">Chất lượng</span>
+                <select
+                  disabled={streamStatus === "live" || streamStatus === "connecting"}
+                  value={config.quality}
+                  onChange={(e) =>
+                    setConfig((c) => ({ ...c, quality: e.target.value as VideoQuality }))
+                  }
+                  className="field !h-[44px] !py-0 px-3 text-xs font-semibold"
+                >
+                  <option value="720p">720p · 30fps (Khuyên dùng)</option>
+                  <option value="1080p">1080p · 30fps</option>
+                  <option value="480p">480p · 24fps (Mạng yếu)</option>
+                </select>
+              </label>
+
+              <div className="flex flex-col gap-1.5">
+                <span className="block text-xs font-semibold leading-4 text-line/75">Vị trí</span>
+                <div
+                  className="grid h-[44px] w-[66px] grid-cols-3 grid-rows-2 gap-1 rounded-lg bg-secondary/60 p-1 ring-1 ring-line/15"
+                  role="group"
+                  aria-label="Chọn vị trí đặt bảng tỉ số"
+                >
+                  {(
+                    [
+                      { id: "top-left", label: "Trên trái" },
+                      { id: "top-center", label: "Trên giữa" },
+                      { id: "top-right", label: "Trên phải" },
+                      { id: "bottom-left", label: "Dưới trái" },
+                      { id: "bottom-center", label: "Dưới giữa" },
+                      { id: "bottom-right", label: "Dưới phải" },
+                    ] as Array<{ id: HudCorner; label: string }>
+                  ).map((pos) => {
+                    const isActive = config.hudPosition === pos.id;
+                    return (
+                      <button
+                        key={pos.id}
+                        type="button"
+                        aria-label={pos.label}
+                        title={pos.label}
+                        onClick={() => {
+                          const { xNorm, yNorm } = getCornerNormCoords(pos.id);
+                          setConfig((c) => ({
+                            ...c,
+                            hudPosition: pos.id,
+                            hudX: xNorm,
+                            hudY: yNorm,
+                          }));
+                        }}
+                        className={`rounded-[4px] transition cursor-pointer ${
+                          isActive
+                            ? "bg-[#0a3320] shadow-2xs"
+                            : "bg-card hover:bg-card/85 ring-1 ring-line/15"
+                        }`}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* Tùy chỉnh toàn bộ màu sắc ô Overlay / bảng tỉ số */}
+            <div className="space-y-3 border-t border-line/10 pt-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="block text-xs font-semibold leading-4 text-line/75">Màu sắc</span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {HUD_THEME_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() =>
+                        setConfig((c) => ({
+                          ...c,
+                          ...preset.colors,
+                        }))
+                      }
+                      className="rounded-md border border-line/20 bg-card px-2.5 py-1 text-[11px] font-bold text-ink hover:bg-secondary/70 transition cursor-pointer"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-2 xl:grid-cols-3 xl:grid-rows-3 xl:grid-flow-col">
+                {(
+                  [
+                    { key: "hudHeaderBg", label: "Nền thanh trên" },
+                    { key: "hudBg", label: "Nền ô đội 1" },
+                    { key: "hudRowAltBg", label: "Nền ô đội 2" },
+                    { key: "hudHeaderText", label: "Chữ thanh trên" },
+                    { key: "hudTextColor", label: "Chữ tên đội" },
+                    { key: "hudScoreText", label: "Chữ ô điểm" },
+                    { key: "hudScoreBg", label: "Nền ô điểm" },
+                    { key: "hudBorderColor", label: "Màu viền khung" },
+                    { key: "hudAccentColor", label: "Màu nhấn / bóng" },
+                  ] as const
+                ).map((item) => (
+                  <label
+                    key={item.key}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-line/15 bg-secondary/35 px-2.5 py-2 cursor-pointer hover:bg-secondary/60 transition"
+                  >
+                    <div className="min-w-0">
+                      <span className="block text-[11px] font-bold text-ink truncate">
+                        {item.label}
+                      </span>
+                      <span className="block text-[10px] font-mono uppercase text-line/60">
+                        {item.key === "hudScoreBg" && config.hudScoreMatchRow
+                          ? "THEO Ô ĐỘI"
+                          : config[item.key]}
+                      </span>
+                    </div>
+                    <input
+                      type="color"
+                      value={config[item.key]}
+                      onChange={(e) =>
+                        setConfig((c) => ({
+                          ...c,
+                          [item.key]: e.target.value,
+                          ...(item.key === "hudScoreBg" ? { hudScoreMatchRow: false } : {}),
+                        }))
+                      }
+                      aria-label={item.label}
+                      className="size-8 shrink-0 cursor-pointer rounded-md border border-line/20 bg-transparent p-0.5"
+                    />
+                  </label>
+                ))}
+              </div>
+            </div>
+            </div>
+
+            <label className="flex items-center gap-3 pt-1 text-xs font-semibold text-ink shrink-0">
+                <span className="shrink-0">Độ đậm nền ô Overlay:</span>
+                <input
+                  type="range"
+                  min={30}
+                  max={100}
+                  step={2}
+                  value={config.hudOpacity}
+                  onChange={(e) =>
+                    setConfig((c) => ({
+                      ...c,
+                      hudOpacity: Number(e.target.value),
+                    }))
+                  }
+                  className="flex-1 accent-[#0a3320] cursor-pointer"
+                />
+                <span className="w-10 text-right font-mono tabular-nums text-line/80">
+                  {config.hudOpacity}%
+                </span>
+              </label>
+          </div>
         </div>
       </div>
+        </>
+      )}
+
+      {/* Modal tạo livestream mới & đặt tên */}
+      {createLinkModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
+          <form
+            onSubmit={handleCreateLinkSubmit}
+            className="w-full max-w-md rounded-2xl bg-card p-5 shadow-2xl ring-1 ring-line/20 space-y-4"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-head text-lg font-bold text-ink">
+                Tạo livestream mới
+              </h3>
+              <button
+                type="button"
+                onClick={() => setCreateLinkModalOpen(false)}
+                className="grid size-8 place-items-center rounded-lg text-line/60 hover:bg-secondary/70 hover:text-ink cursor-pointer"
+                aria-label="Đóng"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+
+            <label className="block space-y-1.5">
+              <span className="text-xs font-semibold text-ink">
+                Tên livestream <span className="text-destructive">*</span>
+              </span>
+              <input
+                type="text"
+                autoFocus
+                required
+                value={newLinkName}
+                onChange={(e) => setNewLinkName(e.target.value)}
+                placeholder="VD: Sân 1, Sân Trung Tâm, Luồng Facebook..."
+                className="field !py-2.5 text-sm font-semibold"
+              />
+            </label>
+
+            <select
+              value={newLinkCourt}
+              onChange={(e) => setNewLinkCourt(e.target.value)}
+              aria-label="Chọn sân"
+              className="field !py-2.5 text-sm font-semibold"
+            >
+              <option value="">Không gán sân</option>
+              {(state.courts || []).map((courtName) => (
+                <option key={courtName} value={courtName}>
+                  {courtName}
+                </option>
+              ))}
+            </select>
+
+            <div className="grid grid-cols-2 gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setCreateLinkModalOpen(false)}
+                className="btn-ghost min-h-[44px] justify-center cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                className="btn-accent min-h-[44px] justify-center font-bold cursor-pointer"
+              >
+                Tạo livestream
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal đổi tên link */}
+      {renameLinkTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
+          <form
+            onSubmit={handleConfirmRenameLink}
+            className="w-full max-w-sm rounded-2xl bg-card p-5 shadow-2xl ring-1 ring-line/20 space-y-4"
+          >
+            <h3 className="font-head text-lg font-bold text-ink">Đổi tên link</h3>
+            <input
+              type="text"
+              autoFocus
+              required
+              value={renameLinkTarget.name}
+              onChange={(e) =>
+                setRenameLinkTarget((prev) => (prev ? { ...prev, name: e.target.value } : null))
+              }
+              className="field !py-2.5 text-sm font-semibold"
+            />
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => setRenameLinkTarget(null)}
+                className="btn-ghost min-h-[44px] justify-center cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                className="btn-accent min-h-[44px] justify-center font-bold cursor-pointer"
+              >
+                Lưu tên
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal xác nhận xóa link */}
+      {deleteLinkTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-sm rounded-2xl bg-card p-5 shadow-2xl ring-1 ring-line/20 space-y-4">
+            <h3 className="font-head text-lg font-bold text-ink">Xóa link này?</h3>
+            <p className="text-sm text-line/75">
+              Tab <strong>{deleteLinkTarget.name}</strong> và cấu hình riêng của link này sẽ bị xóa khỏi giải đấu.
+            </p>
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => setDeleteLinkTarget(null)}
+                className="btn-ghost min-h-[44px] justify-center cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteLink}
+                className="min-h-[44px] rounded-xl bg-destructive px-4 py-2 text-sm font-bold text-white hover:opacity-95 cursor-pointer"
+              >
+                Xóa link
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Modal xác nhận dừng phát tránh bấm nhầm trên điện thoại */}
       {confirmStopOpen && (
@@ -4003,7 +4641,12 @@ function LivestreamPage() {
               Xác nhận dừng Livestream?
             </h3>
             <p className="text-sm text-line/75">
-              Phiên phát trực tiếp hiện tại ({formatDuration(elapsedSeconds)}) sẽ kết thúc trên Facebook.
+              Phiên phát trực tiếp hiện tại ({formatDuration(elapsedSeconds)}) sẽ kết thúc trên{" "}
+              {config.platform === "youtube"
+                ? "YouTube"
+                : config.platform === "facebook"
+                  ? "Facebook"
+                  : "luồng phát"}.
             </p>
             <div className="grid grid-cols-2 gap-2.5">
               <button

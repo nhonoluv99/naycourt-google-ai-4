@@ -279,6 +279,38 @@ export interface UserTournamentArchiveItem {
   isPublicLive?: boolean;
 }
 
+export type CourtOverlayMeta = {
+  updatedAt?: number;
+  [key: string]: unknown;
+};
+
+/** Gộp cấu hình Overlay theo sân một cách đơn điệu theo updatedAt (không bao giờ ghi đè cấu hình mới hơn bằng bản cũ hơn) */
+export function mergeCourtOverlaysMonotonic<T extends CourtOverlayMeta>(
+  olderOrExisting?: Record<string, T>,
+  incoming?: Record<string, T>
+): Record<string, T> | undefined {
+  if (!olderOrExisting && !incoming) return undefined;
+  const result: Record<string, T> = {};
+  const keys = new Set([
+    ...Object.keys(olderOrExisting || {}),
+    ...Object.keys(incoming || {}),
+  ]);
+  for (const key of keys) {
+    const a = olderOrExisting?.[key];
+    const b = incoming?.[key];
+    if (a && !b) {
+      result[key] = a;
+    } else if (b && !a) {
+      result[key] = b;
+    } else if (a && b) {
+      const ta = typeof a.updatedAt === "number" ? a.updatedAt : 0;
+      const tb = typeof b.updatedAt === "number" ? b.updatedAt : 0;
+      result[key] = tb >= ta ? b : a;
+    }
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
 /** Lưu giải đấu vào danh sách lưu trữ vĩnh viễn "Giải đấu của tôi" */
 export async function saveTournamentToArchive(
   userId: string,
@@ -295,6 +327,25 @@ export async function saveTournamentToArchive(
 
     const existingSnap = await getDoc(docRef).catch(() => null);
     const existingData = existingSnap?.exists() ? existingSnap.data() : null;
+
+    let existingCourtOverlays: Record<string, CourtOverlayMeta> | undefined;
+    if (typeof existingData?.stateJson === "string") {
+      try {
+        const parsedExisting = JSON.parse(existingData.stateJson) as {
+          courtOverlays?: Record<string, CourtOverlayMeta>;
+        };
+        if (parsedExisting?.courtOverlays && typeof parsedExisting.courtOverlays === "object") {
+          existingCourtOverlays = parsedExisting.courtOverlays;
+        }
+      } catch {
+        /* ignore parse error */
+      }
+    }
+
+    const mergedCourtOverlays = mergeCourtOverlaysMonotonic(
+      existingCourtOverlays,
+      state.courtOverlays as Record<string, CourtOverlayMeta> | undefined
+    );
 
     const collaborators: Collaborator[] = state.collaborators || existingData?.collaborators || [];
     const isPublicLive: boolean =
@@ -319,7 +370,13 @@ export async function saveTournamentToArchive(
       date: state.date || "",
       courtsCount: state.courts?.length || 1,
       eventsCount: state.events?.length || 1,
-      stateJson: JSON.stringify({ ...state, id: tournamentId, collaborators, isPublicLive }),
+      stateJson: JSON.stringify({
+        ...state,
+        ...(mergedCourtOverlays ? { courtOverlays: mergedCourtOverlays } : {}),
+        id: tournamentId,
+        collaborators,
+        isPublicLive,
+      }),
       createdAt: state.createdAt || existingData?.createdAt || nowIso,
       updatedAt: nowIso,
       collaborators,

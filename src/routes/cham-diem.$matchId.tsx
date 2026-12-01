@@ -1,6 +1,7 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import * as React from "react";
+import { Settings } from "lucide-react";
 import { toast } from "sonner";
 import {
   entryName,
@@ -756,6 +757,7 @@ function LiveScoringPage() {
             }
             updateMatch(match.id, {
               status: "live",
+              paused: false,
               live: {
                 ...defaultLive(),
                 ...live,
@@ -1235,20 +1237,22 @@ function LiveScoringPage() {
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col bg-paper text-ink overflow-y-auto">
-      <div className="flex items-center justify-between border-b border-line/10 px-4 py-2.5">
-        {isRefereeUser ? (
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line/10 px-4 py-2.5">
+        <div className="flex items-center gap-2">
+          {!isRefereeUser && (
+            <Link to="/quan-ly-giai" className="btn-ghost !px-2.5 !py-1.5 text-xs">
+              ← Về Quản lý giải
+            </Link>
+          )}
           <button
             type="button"
             onClick={() => setStarted(false)}
             className="btn-ghost !px-2.5 !py-1.5 text-xs cursor-pointer"
           >
-            ← Cài đặt trận
+            <Settings className="size-3.5 shrink-0" />
+            <span>Cài đặt chấm điểm</span>
           </button>
-        ) : (
-          <Link to="/quan-ly-giai" className="btn-ghost !px-2.5 !py-1.5 text-xs">
-            ← Về Quản lý giải
-          </Link>
-        )}
+        </div>
         <div className="flex items-center gap-2">
           <span className="text-xs font-semibold text-line/60">
             {match.court} {match.referee ? `· TT: ${match.referee}` : ""}

@@ -1543,6 +1543,13 @@ function MatchCard({
   const hasNote = Boolean(m.note || m.live?.note);
 
   const isDone = m.status === "done" || (m.scoreA !== null && m.scoreB !== null);
+  const isPaused =
+    !isDone &&
+    m.status === "pending" &&
+    Boolean(
+      m.paused ||
+        (m.live && (m.live.a > 0 || m.live.b > 0 || (m.live.history?.length ?? 0) > 0)),
+    );
 
   const isRoundRobin =
     !m.groupName ||
@@ -1636,7 +1643,13 @@ function MatchCard({
             </span>
           )}
           {m.status === "pending" && (
-            <span className="text-[10px] font-medium text-line/50">Chờ</span>
+            <span
+              className={`text-[10px] ${
+                isPaused ? "font-bold text-amber-600" : "font-medium text-line/50"
+              }`}
+            >
+              {isPaused ? "Tạm dừng" : "Chờ"}
+            </span>
           )}
 
           {compact && !isReadOnly && onRemoveFromTimeline && (
@@ -1668,7 +1681,7 @@ function MatchCard({
             />
           </div>
           <ScoreBox
-            value={m.status === "live" && m.live ? (m.live.a ?? 0) : m.scoreA}
+            value={(m.status === "live" || isPaused) && m.live ? (m.live.a ?? 0) : m.scoreA}
             onCommit={(v) => onScore("scoreA", v)}
             isWinning={aWin}
             compact={compact}
@@ -1688,7 +1701,7 @@ function MatchCard({
             />
           </div>
           <ScoreBox
-            value={m.status === "live" && m.live ? (m.live.b ?? 0) : m.scoreB}
+            value={(m.status === "live" || isPaused) && m.live ? (m.live.b ?? 0) : m.scoreB}
             onCommit={(v) => onScore("scoreB", v)}
             isWinning={bWin}
             compact={compact}
@@ -1736,6 +1749,37 @@ function MatchCard({
                 >
                   ↺ Lại
                 </button>
+              ) : isPaused ? (
+                <>
+                  <button
+                    className="btn-ghost !px-1.5 !py-0.5 text-[10px] text-[#0a3320] font-bold whitespace-nowrap cursor-pointer"
+                    style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+                    onClick={() => onStatus("live")}
+                  >
+                    ▶ Tiếp tục
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onReset}
+                    title="Bắt đầu lại"
+                    aria-label="Bắt đầu lại"
+                    className="btn-ghost !px-1.5 !py-0.5 text-[10px] inline-flex items-center justify-center cursor-pointer shrink-0"
+                  >
+                    <svg
+                      className="size-3"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+                      <path d="M3 3v5h5" />
+                    </svg>
+                  </button>
+                </>
               ) : (
                 <button
                   className={`btn-ghost !px-1.5 !py-0.5 text-[10px] whitespace-nowrap cursor-pointer ${
@@ -1846,6 +1890,37 @@ function MatchCard({
               >
                 ↺ Bắt đầu lại
               </button>
+            ) : isPaused ? (
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  className="btn-ghost !px-2.5 !py-1 text-[11px] justify-center text-center shrink-0 cursor-pointer text-[#0a3320] font-bold"
+                  style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+                  onClick={() => onStatus("live")}
+                >
+                  ▶ Tiếp tục
+                </button>
+                <button
+                  type="button"
+                  onClick={onReset}
+                  title="Bắt đầu lại"
+                  aria-label="Bắt đầu lại"
+                  className="btn-ghost !px-2 !py-1 text-[11px] inline-flex items-center justify-center shrink-0 cursor-pointer"
+                >
+                  <svg
+                    className="size-3.5"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+                    <path d="M3 3v5h5" />
+                  </svg>
+                </button>
+              </div>
             ) : (
               <button
                 className={`btn-ghost !px-2 !py-1 text-[11px] min-w-[96px] justify-center text-center shrink-0 cursor-pointer ${
@@ -2028,6 +2103,13 @@ function KoCard({
   const aWin = m.scoreA !== null && m.scoreB !== null && m.scoreA > m.scoreB;
   const bWin = m.scoreA !== null && m.scoreB !== null && m.scoreB > m.scoreA;
   const isDone = m.status === "done" || (m.scoreA !== null && m.scoreB !== null);
+  const isPaused =
+    !isDone &&
+    m.status === "pending" &&
+    Boolean(
+      m.paused ||
+        (m.live && (m.live.a > 0 || m.live.b > 0 || (m.live.history?.length ?? 0) > 0)),
+    );
   const hasNote = Boolean(m.note || m.live?.note);
 
   const formatSeed = (str?: string | null) => {
@@ -2259,7 +2341,7 @@ function KoCard({
               <span className="text-line/40 font-mono text-xs px-2 select-none">-</span>
             ) : (
               <ScoreBox
-                value={m.status === "live" && m.live ? (m.live.a ?? 0) : m.scoreA}
+                value={(m.status === "live" || isPaused) && m.live ? (m.live.a ?? 0) : m.scoreA}
                 onCommit={(v) => onScore("scoreA", v)}
                 isWinning={aWin}
                 large={isFinal}
@@ -2353,7 +2435,7 @@ function KoCard({
               <span className="text-line/40 font-mono text-xs px-2 select-none">-</span>
             ) : (
               <ScoreBox
-                value={m.status === "live" && m.live ? (m.live.b ?? 0) : m.scoreB}
+                value={(m.status === "live" || isPaused) && m.live ? (m.live.b ?? 0) : m.scoreB}
                 onCommit={(v) => onScore("scoreB", v)}
                 isWinning={bWin}
                 large={isFinal}
@@ -2386,6 +2468,41 @@ function KoCard({
               >
                 ↺ Lại
               </button>
+            ) : isPaused ? (
+              <>
+                <button
+                  disabled={isByeA || isByeB}
+                  className={`btn-ghost !px-1.5 !py-0.5 text-[10px] text-[#0a3320] font-bold whitespace-nowrap shrink-0 cursor-pointer ${
+                    isByeA || isByeB ? "opacity-40 cursor-not-allowed" : ""
+                  }`}
+                  style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+                  onClick={() => onStatus("live")}
+                >
+                  ▶ Tiếp tục
+                </button>
+                <button
+                  type="button"
+                  disabled={isByeA || isByeB}
+                  onClick={onReset}
+                  title="Bắt đầu lại"
+                  aria-label="Bắt đầu lại"
+                  className="btn-ghost !px-1.5 !py-0.5 text-[10px] inline-flex items-center justify-center shrink-0 cursor-pointer"
+                >
+                  <svg
+                    className="size-3"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+                    <path d="M3 3v5h5" />
+                  </svg>
+                </button>
+              </>
             ) : (
               <button
                 disabled={isByeA || isByeB}
@@ -3971,8 +4088,8 @@ function ManagePage() {
     const applyReset = () => {
       const patched: Match[] = state.matches.map((x) => {
         if (x.id !== m.id) return x;
-        const { live: _live, ...rest } = x;
-        return { ...rest, scoreA: null, scoreB: null, status: "pending" as const, startedAt: undefined } as any;
+        const { live: _live, paused: _paused, startedAt: _startedAt, ...rest } = x;
+        return { ...rest, scoreA: null, scoreB: null, status: "pending" as const } as any;
       });
       if (m.stage === "group" && koMatches.length > 0 && !hasKoStarted && !isKoLocked) {
         const updatedGroupMatches = patched.filter((x) => x.eventId === ev.id && x.stage === "group");
@@ -4068,6 +4185,7 @@ function ManagePage() {
       const doStatus = () => {
         updateMatch(m.id, {
           status: s,
+          paused: s === "pending" && m.status === "live",
           startedAt: s === "live" ? Date.now() : undefined,
         } as any);
       };
@@ -4849,7 +4967,11 @@ function ManagePage() {
         }}
         onStatus={(s) => {
           if (isReadOnly) return;
-          updateMatch(m.id, { status: s, startedAt: s === "live" ? Date.now() : undefined } as any);
+          updateMatch(m.id, {
+            status: s,
+            paused: s === "pending" && m.status === "live",
+            startedAt: s === "live" ? Date.now() : undefined,
+          } as any);
         }}
         onReset={() => {
           if (isReadOnly) return;
@@ -5506,7 +5628,13 @@ function ManagePage() {
                     {!isReadOnly && (
                       <button
                         type="button"
-                        onClick={() => updateMatch(m.id, { status: "pending", startedAt: undefined } as any)}
+                        onClick={() =>
+                          updateMatch(m.id, {
+                            status: "pending",
+                            paused: true,
+                            startedAt: undefined,
+                          } as any)
+                        }
                         className="rounded px-2 py-1 text-[10px] font-bold text-red-600 bg-red-500/10 hover:bg-red-500/20 transition cursor-pointer flex items-center gap-1 shrink-0"
                         style={{ fontFamily: "'Space Grotesk', sans-serif" }}
                         title="Tạm dừng trận đấu"

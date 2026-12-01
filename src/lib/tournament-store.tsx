@@ -20,6 +20,7 @@ import {
   recordUserLogin,
   updateTournamentCollaborators,
   subscribeToPublicTournament,
+  mergeCourtOverlaysMonotonic,
   onAuthStateChanged,
   type User,
   type UserTournamentArchiveItem,
@@ -129,6 +130,8 @@ export type Match = {
   court: string;
   referee: string;
   status: MatchStatus;
+  startedAt?: number;
+  paused?: boolean;
   note?: string;
   live?: LiveState;
   /** Chữ ký xác nhận sau trận của hai đội */
@@ -205,7 +208,16 @@ export type TEvent = {
 };
 
 export type CourtOverlayConfig = {
+  id?: string;
+  name?: string;
+  createdAt?: number;
+  assignedCourt?: string;
+  selectedEventId?: string;
+  selectedRoundKey?: string;
   matchId?: string;
+  aspect?: "16:9" | "9:16";
+  quality?: "480p" | "720p" | "1080p";
+  overlayBg?: "transparent" | "green";
   showHud?: boolean;
   hudPosition?: string;
   hudX?: number;
@@ -223,6 +235,7 @@ export type CourtOverlayConfig = {
   hudOpacity?: number;
   hudScoreMatchRow?: boolean;
   updatedAt?: number;
+  deleted?: boolean;
 };
 
 export type TournamentState = {
@@ -662,6 +675,7 @@ export function TournamentProvider({ children }: { children: ReactNode }) {
       if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
       syncTimerRef.current = setTimeout(async () => {
         setIsSyncing(true);
+        lastCommitTimeRef.current = Date.now();
         try {
           const curUser = auth.currentUser;
           await saveTournamentToArchive(
@@ -681,6 +695,7 @@ export function TournamentProvider({ children }: { children: ReactNode }) {
           console.error("Lỗi tự động lưu giải liên tục:", err);
         } finally {
           if (syncSeqRef.current === seq) {
+            lastCommitTimeRef.current = Date.now();
             syncPendingRef.current = false;
           }
           setIsSyncing(false);
@@ -872,7 +887,15 @@ export function TournamentProvider({ children }: { children: ReactNode }) {
         isLiveUrl &&
         prevSelected &&
         sanitizedWithId.events.some((e) => e.id === prevSelected);
-      return keepPrevSelected ? { ...sanitizedWithId, selectedEventId: prevSelected } : sanitizedWithId;
+      const shouldMergeOverlays = isLiveUrl || (tourId && prev.id === tourId);
+      const mergedCourtOverlays = shouldMergeOverlays
+        ? mergeCourtOverlaysMonotonic(prev.courtOverlays, sanitizedWithId.courtOverlays)
+        : sanitizedWithId.courtOverlays;
+      return {
+        ...sanitizedWithId,
+        ...(mergedCourtOverlays ? { courtOverlays: mergedCourtOverlays } : {}),
+        ...(keepPrevSelected ? { selectedEventId: prevSelected } : {}),
+      };
     });
 
     const snap = JSON.stringify(sanitizedWithId);
@@ -1113,7 +1136,7 @@ export function TournamentProvider({ children }: { children: ReactNode }) {
     const unsub = subscribeToPublicTournament(activeTournamentId, (item) => {
       if (!item?.stateJson) return;
       // Bỏ qua trong lúc máy hiện tại đang có thay đổi cục bộ chưa đồng bộ xong
-      if (syncPendingRef.current || Date.now() - lastCommitTimeRef.current < 350) return;
+      if (syncPendingRef.current || Date.now() - lastCommitTimeRef.current < 800) return;
 
       try {
         const parsed = JSON.parse(item.stateJson) as TournamentState;
@@ -1122,14 +1145,21 @@ export function TournamentProvider({ children }: { children: ReactNode }) {
         const prevSelected = prev.selectedEventId;
         const keepPrevSelected =
           prevSelected && sanitized.events.some((e) => e.id === prevSelected);
-        const mergedState = keepPrevSelected
-          ? { ...sanitized, selectedEventId: prevSelected }
-          : sanitized;
+        const mergedCourtOverlays = mergeCourtOverlaysMonotonic(
+          prev.courtOverlays,
+          sanitized.courtOverlays,
+        );
+        const mergedState: TournamentState = {
+          ...sanitized,
+          ...(mergedCourtOverlays ? { courtOverlays: mergedCourtOverlays } : {}),
+          ...(keepPrevSelected ? { selectedEventId: prevSelected } : {}),
+        };
 
         const nextSnap = JSON.stringify(mergedState);
         const curSnap = JSON.stringify(prev);
         if (nextSnap === curSnap) return;
 
+        stateRef.current = mergedState;
         setState(mergedState);
         const rawSnap = JSON.stringify(sanitized);
         savedSnapshotRef.current = rawSnap;

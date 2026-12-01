@@ -87,7 +87,13 @@ const NAV = [
   { to: "/livestream", label: "Livestream" },
 ] as const;
 
-function Header({ isWide }: { isWide: boolean }) {
+function Header({
+  isWide,
+  isCenteredWide,
+}: {
+  isWide: boolean;
+  isCenteredWide?: boolean;
+}) {
   const {
     state,
     user,
@@ -246,7 +252,7 @@ function Header({ isWide }: { isWide: boolean }) {
     <div className="relative z-40 border-b-4 border-line">
       <div
         className={`mx-auto flex w-full ${
-          isWide ? "sticky left-0 max-w-[100vw]" : "max-w-5xl"
+          isCenteredWide ? "max-w-[1440px]" : isWide ? "sticky left-0 max-w-[100vw]" : "max-w-5xl"
         } flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6 lg:px-8`}
       >
         {isLiveUrl ? (
@@ -518,14 +524,18 @@ function RootContent() {
     return <Outlet />;
   }
 
-  const isWide = pathname.startsWith("/van-dong-vien") || pathname.startsWith("/quan-ly-giai");
-  const containerClass = isWide
-    ? "mx-auto w-full px-4 py-8 sm:px-6 lg:px-8 lg:py-10"
-    : "mx-auto w-full max-w-5xl px-4 py-8 sm:px-6 lg:px-8 lg:py-10";
+  const isTableWide = pathname.startsWith("/van-dong-vien") || pathname.startsWith("/quan-ly-giai");
+  const isCenteredWide = pathname.startsWith("/livestream");
+  const isWide = isTableWide || isCenteredWide;
+  const containerClass = isCenteredWide
+    ? "mx-auto w-full max-w-[1440px] px-4 py-8 sm:px-6 lg:px-8 lg:py-10"
+    : isTableWide
+      ? "mx-auto w-full px-4 py-8 sm:px-6 lg:px-8 lg:py-10"
+      : "mx-auto w-full max-w-5xl px-4 py-8 sm:px-6 lg:px-8 lg:py-10";
 
   return (
-    <div className={`min-h-screen ${isWide ? "min-w-fit w-full" : ""} bg-paper font-body text-ink`}>
-      <Header isWide={isWide} />
+    <div className={`min-h-screen ${isTableWide ? "min-w-fit w-full" : ""} bg-paper font-body text-ink`}>
+      <Header isWide={isWide} isCenteredWide={isCenteredWide} />
       <div className="courtlines">
         <div className={containerClass}>
           {/* Required: nested routes render here. */}
@@ -533,7 +543,7 @@ function RootContent() {
         </div>
         <div
           className={`mx-auto flex w-full items-center gap-2 px-4 pb-8 text-xs font-medium text-line/50 sm:px-6 lg:px-8 ${
-            isWide ? "max-w-none" : "max-w-5xl"
+            isCenteredWide ? "max-w-[1440px]" : isWide ? "max-w-none" : "max-w-5xl"
           }`}
         >
           <span className="size-2 shrink-0 rounded-full bg-accent" />
